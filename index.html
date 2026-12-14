@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Linn Eats — Food Delivery</title>
+<meta name="description" content="Linn Eats: order food from local restaurants, track your rider live, earn loyalty points.">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="brand-logo">🍜</span><span class="brand-name">Linn <em>Eats</em></span></div>
+  <div class="topbar-actions">
+    <span id="loyaltyBadge" class="loyalty-badge" title="Loyalty points">⭐ 0</span>
+    <button id="notifBtn" class="icon-btn" type="button" aria-label="Notifications">🔔<span id="notifCount" class="badge hidden">0</span></button>
+    <button id="langBtn" class="pill-btn" type="button">မြန်မာ</button>
+    <button id="accountBtn" class="pill-btn" type="button">👤 <span data-i18n="account">Account</span></button>
+    <button id="darkBtn" class="icon-btn" type="button" aria-label="Dark mode">🌙</button>
+  </div>
+</header>
+
+<div id="demoBanner" class="demo-banner hidden"></div>
+
+<main class="container">
+
+  <!-- ============ HOME ============ -->
+  <section id="view-home" class="view">
+    <div class="hero">
+      <h1 data-i18n="heroTitle">Hungry? Food at your door, fast.</h1>
+      <p data-i18n="heroSub">Order from local favourites — use WELCOME10 for 10% off or FREEDEL for free delivery.</p>
+      <input id="searchInput" class="search" type="search" data-i18n-ph="searchPh" placeholder="Search restaurants or dishes…">
+    </div>
+
+    <div class="filters card">
+      <label><span data-i18n="cuisine">Cuisine</span>
+        <select id="cuisineFilter"><option value="">All</option></select>
+      </label>
+      <label><span data-i18n="maxFee">Max delivery fee</span>
+        <select id="priceFilter">
+          <option value="">Any</option><option value="1">≤ £1.00</option>
+          <option value="1.5">≤ £1.50</option><option value="2">≤ £2.00</option><option value="3">≤ £3.00</option>
+        </select>
+      </label>
+      <label><span data-i18n="minRating">Min rating</span>
+        <select id="ratingFilter">
+          <option value="">Any</option><option value="4.5">4.5+</option>
+          <option value="4.7">4.7+</option><option value="4.8">4.8+</option>
+        </select>
+      </label>
+      <label class="check"><input id="vegToggle" type="checkbox"> <span data-i18n="vegOptions">Has veg options</span></label>
+      <label class="check"><input id="favOnlyToggle" type="checkbox"> <span data-i18n="favOnly">Favourites only</span></label>
+    </div>
+
+    <h2 class="section-title" data-i18n="restaurants">Restaurants near you</h2>
+    <div id="restaurantGrid" class="grid"></div>
+    <p id="homeEmpty" class="empty hidden" data-i18n="noResults">No restaurants match your search.</p>
+  </section>
+
+  <!-- ============ RESTAURANT ============ -->
+  <section id="view-restaurant" class="view hidden">
+    <button id="backBtn" class="ghost-btn" type="button">← <span data-i18n="back">Back</span></button>
+    <div id="restHero" class="rest-hero">
+      <div id="restEmoji" class="rest-emoji">🍽️</div>
+      <div class="rest-head">
+        <h2 id="restName"></h2>
+        <p id="restMeta" class="muted"></p>
+        <p id="restDesc"></p>
+        <div class="row-gap">
+          <button id="favBtnDetail" class="pill-btn" type="button">♡</button>
+          <button id="chatOpenBtn" class="pill-btn" type="button">💬 <span data-i18n="chatRestaurant">Chat with restaurant</span></button>
+        </div>
+      </div>
+    </div>
+    <h3 class="section-title" data-i18n="menu">Menu</h3>
+    <div id="menuList"></div>
+
+    <h3 class="section-title" data-i18n="reviews">Reviews</h3>
+    <div id="reviewsList" class="stack"></div>
+    <form id="reviewForm" class="card stack">
+      <h4 data-i18n="writeReview">Write a review</h4>
+      <input id="reviewAuthor" type="text" maxlength="60" data-i18n-ph="yourName" placeholder="Your name">
+      <label><span data-i18n="rating">Rating</span>
+        <select id="reviewRating">
+          <option value="5">★★★★★ (5)</option><option value="4">★★★★ (4)</option>
+          <option value="3">★★★ (3)</option><option value="2">★★ (2)</option><option value="1">★ (1)</option>
+        </select>
+      </label>
+      <textarea id="reviewComment" rows="2" maxlength="500" data-i18n-ph="reviewPh" placeholder="How was the food?"></textarea>
+      <button id="reviewSubmit" class="primary-btn" type="submit" data-i18n="postReview">Post review</button>
+    </form>
+  </section>
+
+  <!-- ============ CART / CHECKOUT ============ -->
+  <section id="view-cart" class="view hidden">
+    <h2 class="section-title" data-i18n="yourCart">Your cart</h2>
+    <p id="cartEmpty" class="empty" data-i18n="cartEmpty">Your cart is empty — add something tasty from the home page.</p>
+    <div id="cartWrap" class="hidden">
+      <div class="card">
+        <div class="row-between"><strong id="cartRestaurantName"></strong>
+          <button id="clearCartBtn" class="ghost-btn danger" type="button" data-i18n="clearCart">Clear cart</button></div>
+        <div id="cartItems" class="stack"></div>
+      </div>
+
+      <div class="card stack">
+        <h3 data-i18n="promo">Promo code</h3>
+        <div class="row-gap">
+          <input id="promoInput" type="text" maxlength="30" placeholder="WELCOME10 / FREEDEL">
+          <button id="promoApplyBtn" class="pill-btn" type="button" data-i18n="apply">Apply</button>
+        </div>
+        <p id="promoMsg" class="muted"></p>
+        <label><span data-i18n="distance">Delivery distance</span>
+          <select id="distanceSelect">
+            <option value="1">Under 2 km (base fee)</option>
+            <option value="3">2–5 km (+£1.00)</option>
+            <option value="7">5–10 km (+£2.50)</option>
+            <option value="12">Over 10 km (+£4.50)</option>
+          </select>
+        </label>
+        <div class="totals">
+          <div class="row-between"><span data-i18n="subtotal">Subtotal</span><span id="subtotalVal">£0.00</span></div>
+          <div class="row-between hidden" id="discountRow"><span data-i18n="discount">Discount</span><span id="discountVal">−£0.00</span></div>
+          <div class="row-between"><span data-i18n="deliveryFee">Delivery fee</span><span id="feeVal">£0.00</span></div>
+          <div class="row-between grand"><span data-i18n="total">Total</span><span id="totalVal">£0.00</span></div>
+          <div class="row-between muted"><span data-i18n="pointsEarn">Loyalty points you'll earn</span><span id="pointsVal">0 ⭐</span></div>
+        </div>
+      </div>
+
+      <form id="checkoutForm" class="card stack">
+        <h3 data-i18n="checkout">Checkout</h3>
+        <input id="coName" type="text" maxlength="80" required data-i18n-ph="fullName" placeholder="Full name">
+        <input id="coPhone" type="tel" maxlength="30" required data-i18n-ph="phone" placeholder="Phone number">
+        <textarea id="coAddress" rows="2" maxlength="300" required data-i18n-ph="address" placeholder="Delivery address"></textarea>
+        <div class="stack">
+          <strong>📍 <span data-i18n="deliveryLocation">Delivery location</span></strong>
+          <p class="muted" data-i18n="locationHint">Tap the map to drop your pin, or enter a London postcode area (e.g. SE10, E15, SW4).</p>
+          <div class="row-gap">
+            <input id="coPostcode" type="text" maxlength="8" placeholder="Postcode e.g. SE10">
+            <button id="postcodeBtn" class="pill-btn" type="button" data-i18n="usePostcode">Use postcode</button>
+          </div>
+          <div id="checkoutMap" class="leaflet-map" role="application" aria-label="Delivery location map"></div>
+          <p id="locationMsg" class="muted"></p>
+          <div class="row-gap">
+            <label>Lat <input id="coLat" type="number" step="0.0001" min="-90" max="90"></label>
+            <label>Lng <input id="coLng" type="number" step="0.0001" min="-180" max="180"></label>
+          </div>
+        </div>
+        <fieldset class="pay-methods">
+          <legend data-i18n="payment">Payment (demo)</legend>
+          <label class="check"><input id="payCard" type="radio" name="pay" value="card" checked> 💳 <span data-i18n="payCard">Card</span></label>
+          <label class="check"><input id="payCash" type="radio" name="pay" value="cash"> 💵 <span data-i18n="payCash">Cash on delivery</span></label>
+        </fieldset>
+        <div id="cardFields" class="stack">
+          <input id="cardNumber" type="text" inputmode="numeric" maxlength="19" placeholder="4242 4242 4242 4242 (demo)">
+          <div class="row-gap">
+            <input id="cardExpiry" type="text" maxlength="5" placeholder="MM/YY">
+            <input id="cardCvc" type="text" inputmode="numeric" maxlength="4" placeholder="CVC">
+          </div>
+        </div>
+        <label class="check"><input id="scheduleToggle" type="checkbox"> <span data-i18n="schedule">Schedule for later</span></label>
+        <div id="scheduleWrap" class="hidden">
+          <input id="scheduleTime" type="datetime-local">
+        </div>
+        <p id="checkoutMsg" class="muted"></p>
+        <button id="placeOrderBtn" class="primary-btn big" type="submit" data-i18n="placeOrder">Place order</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- ============ ORDERS / TRACKING ============ -->
+  <section id="view-orders" class="view hidden">
+    <h2 class="section-title" data-i18n="tracking">Order tracking</h2>
+    <div id="trackingCard" class="card hidden">
+      <div class="row-between"><strong id="trackTitle"></strong><span id="etaVal" class="muted"></span></div>
+      <ol id="trackSteps" class="steps">
+        <li data-step="placed"><span class="dot">🧾</span><span data-i18n="stPlaced">Placed</span></li>
+        <li data-step="preparing"><span class="dot">🍳</span><span data-i18n="stPreparing">Preparing</span></li>
+        <li data-step="on_the_way"><span class="dot">🛵</span><span data-i18n="stOnWay">On the way</span></li>
+        <li data-step="delivered"><span class="dot">😋</span><span data-i18n="stDelivered">Delivered</span></li>
+      </ol>
+      <div id="trackingMap" class="leaflet-map hidden" role="application" aria-label="Live delivery map"></div>
+      <p id="mapNote" class="muted"></p>
+      <div class="map-wrap" id="svgMapWrap">
+        <svg id="mapSvg" viewBox="0 0 400 240" role="img" aria-label="Live delivery map (simulated)">
+          <rect x="0" y="0" width="400" height="240" class="map-bg"></rect>
+          <path d="M0,60 H400 M0,130 H400 M0,200 H400 M70,0 V240 M170,0 V240 M280,0 V240" class="map-roads"></path>
+          <path id="routePath" d="M40,200 C120,200 110,110 190,110 S320,70 360,40" class="map-route"></path>
+          <text x="28" y="222" class="map-label">🍽️</text>
+          <text x="348" y="32" class="map-label">🏠</text>
+          <g id="riderMarker"><circle r="15" class="rider-halo"></circle><text y="6" text-anchor="middle" class="rider-emoji">🛵</text></g>
+        </svg>
+      </div>
+      <div id="trackItems" class="stack"></div>
+      <div class="row-between grand"><span data-i18n="total">Total</span><span id="trackTotal"></span></div>
+      <div class="row-gap">
+        <button id="trackChatBtn" class="pill-btn" type="button">💬 <span data-i18n="chatRider">Chat with rider</span></button>
+        <button id="simulateBtn" class="pill-btn hidden" type="button" data-i18n="simulate">Simulate next step ▶</button>
+      </div>
+    </div>
+    <p id="noTracking" class="empty" data-i18n="noActiveOrder">No active order yet.</p>
+
+    <h2 class="section-title" data-i18n="orderHistory">Order history</h2>
+    <div id="orderHistory" class="stack"></div>
+    <p id="historyEmpty" class="empty hidden" data-i18n="noOrders">No past orders.</p>
+  </section>
+
+  <!-- ============ MORE ============ -->
+  <section id="view-more" class="view hidden">
+    <h2 class="section-title" data-i18n="more">More</h2>
+    <div class="card stack">
+      <div class="row-between"><span>⭐ <span data-i18n="loyalty">Loyalty points</span></span><strong id="moreLoyalty">0</strong></div>
+      <p class="muted" data-i18n="loyaltyHint">Earn 1 point per £1 spent on every order.</p>
+      <div class="row-gap">
+        <button id="adminOpenBtn" class="pill-btn" type="button">🛠️ <span data-i18n="admin">Admin panel</span></button>
+        <button id="riderOpenBtn" class="pill-btn" type="button">🛵 <span data-i18n="riderView">Rider view</span></button>
+        <button id="accountOpenBtn" class="pill-btn" type="button">👤 <span data-i18n="account">Account</span></button>
+        <button id="ownerOpenBtn" class="pill-btn" type="button">🏪 <span data-i18n="ownerPanel">Restaurant owner</span></button>
+      </div>
+    </div>
+
+    <h3 class="section-title">❤️ <span data-i18n="favourites">Favourites</span></h3>
+    <div id="favList" class="grid"></div>
+    <p id="favEmpty" class="empty hidden" data-i18n="noFavs">No favourites yet — tap ♡ on a restaurant.</p>
+
+    <h3 class="section-title">🔔 <span data-i18n="notifications">Notifications</span></h3>
+    <div id="notifList" class="stack"></div>
+    <p id="notifEmpty" class="empty hidden" data-i18n="noNotifs">No notifications.</p>
+  </section>
+
+  <!-- ============ ADMIN ============ -->
+  <section id="view-admin" class="view hidden">
+    <button id="adminBackBtn" class="ghost-btn" type="button">← <span data-i18n="back">Back</span></button>
+    <h2 class="section-title">🛠️ <span data-i18n="admin">Admin panel</span></h2>
+    <div class="card stack">
+      <div class="row-gap">
+        <input id="adminPass" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" data-i18n-ph="adminPassPh" placeholder="Admin password">
+        <button id="adminLoginBtn" class="primary-btn" type="button" data-i18n="unlock">Unlock</button>
+        <button id="adminRefreshBtn" class="pill-btn hidden" type="button">↻ <span data-i18n="refresh">Refresh</span></button>
+      </div>
+      <p id="adminMsg" class="muted"></p>
+    </div>
+
+    <div id="adminPanel" class="hidden">
+      <div class="card stack">
+        <h3 data-i18n="analytics">Analytics</h3>
+        <div id="analyticsTotals" class="stat-row"></div>
+        <h4 data-i18n="salesByDay">Sales by day (14 days)</h4>
+        <div id="chartByDay" class="chart"></div>
+        <h4 data-i18n="salesByRest">Sales by restaurant</h4>
+        <div id="chartByRest" class="chart"></div>
+      </div>
+
+      <div class="card stack">
+        <h3 data-i18n="orders">Orders</h3>
+        <div id="adminOrders" class="stack"></div>
+      </div>
+
+      <div class="card stack">
+        <h3 data-i18n="notificationQueues">Email / SMS queues</h3>
+        <p class="muted" data-i18n="queuesNote">Queued only — no mail/SMS provider configured yet, so nothing has been sent.</p>
+        <h4>📧 Email queue</h4>
+        <div id="adminEmailQueue" class="stack"></div>
+        <h4>📱 SMS queue</h4>
+        <div id="adminSmsQueue" class="stack"></div>
+      </div>
+
+      <form id="restForm" class="card stack">
+        <h3 data-i18n="restaurantCrud">Add / edit restaurant</h3>
+        <input id="arId" type="hidden">
+        <input id="arName" type="text" maxlength="100" required data-i18n-ph="restNamePh" placeholder="Name">
+        <div class="row-gap">
+          <input id="arCuisine" type="text" maxlength="60" data-i18n-ph="cuisine" placeholder="Cuisine">
+          <input id="arEmoji" type="text" maxlength="8" placeholder="Emoji 🍽️">
+        </div>
+        <div class="row-gap">
+          <label><span data-i18n="rating">Rating</span><input id="arRating" type="number" step="0.1" min="1" max="5" value="4.5"></label>
+          <label><span data-i18n="mins">Mins</span><input id="arMins" type="number" min="5" max="180" value="30"></label>
+          <label><span data-i18n="fee">Fee £</span><input id="arFee" type="number" step="0.01" min="0" value="1.49"></label>
+        </div>
+        <input id="arGradient" type="text" maxlength="120" placeholder="linear-gradient(135deg,#f97316,#dc2626)">
+        <textarea id="arDesc" rows="2" maxlength="300" data-i18n-ph="description" placeholder="Description"></textarea>
+        <label class="check"><input id="arOpen" type="checkbox" checked> <span data-i18n="isOpen">Open for orders</span></label>
+        <div class="row-gap">
+          <button id="arSaveBtn" class="primary-btn" type="submit" data-i18n="saveRestaurant">Save restaurant</button>
+          <button id="arResetBtn" class="ghost-btn" type="button" data-i18n="clearForm">Clear form</button>
+        </div>
+      </form>
+      <div class="card stack"><h3 data-i18n="allRestaurants">All restaurants</h3><div id="adminRestList" class="stack"></div></div>
+
+      <form id="menuForm" class="card stack">
+        <h3 data-i18n="menuCrud">Add / edit menu item</h3>
+        <input id="amId" type="hidden">
+        <label><span data-i18n="restaurant">Restaurant</span><select id="amRestaurant"></select></label>
+        <input id="amName" type="text" maxlength="100" required data-i18n-ph="itemNamePh" placeholder="Item name">
+        <textarea id="amDesc" rows="2" maxlength="300" data-i18n-ph="description" placeholder="Description"></textarea>
+        <div class="row-gap">
+          <label><span data-i18n="price">Price £</span><input id="amPrice" type="number" step="0.01" min="0" required></label>
+          <input id="amCategory" type="text" maxlength="60" placeholder="Category">
+          <input id="amEmoji" type="text" maxlength="8" placeholder="Emoji">
+        </div>
+        <label class="check"><input id="amVeg" type="checkbox"> 🌱 <span data-i18n="vegetarian">Vegetarian</span></label>
+        <label class="check"><input id="amAvailable" type="checkbox" checked> <span data-i18n="available">Available</span></label>
+        <div class="row-gap">
+          <button id="amSaveBtn" class="primary-btn" type="submit" data-i18n="saveItem">Save item</button>
+          <button id="amResetBtn" class="ghost-btn" type="button" data-i18n="clearForm">Clear form</button>
+        </div>
+      </form>
+      <div class="card stack"><h3 data-i18n="allMenuItems">All menu items</h3><div id="adminMenuList" class="stack"></div></div>
+    </div>
+  </section>
+
+  <!-- ============ RIDER ============ -->
+  <section id="view-rider" class="view hidden">
+    <button id="riderBackBtn" class="ghost-btn" type="button">← <span data-i18n="back">Back</span></button>
+    <h2 class="section-title">🛵 <span data-i18n="riderView">Rider view</span></h2>
+    <div class="card stack">
+      <div class="row-gap">
+        <input id="riderPass" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" data-i18n-ph="adminPassPh" placeholder="Admin password">
+        <input id="riderName" type="text" maxlength="80" data-i18n-ph="riderNamePh" placeholder="Your rider name">
+        <button id="riderRefreshBtn" class="primary-btn" type="button">↻ <span data-i18n="loadOrders">Load orders</span></button>
+      </div>
+      <p id="riderMsg" class="muted"></p>
+    </div>
+    <div id="riderList" class="stack"></div>
+    <p id="riderEmpty" class="empty hidden" data-i18n="noRiderOrders">No ready / on-the-way orders right now.</p>
+  </section>
+  <!-- ============ ACCOUNT ============ -->
+  <section id="view-account" class="view hidden">
+    <button id="accountBackBtn" class="ghost-btn" type="button">← <span data-i18n="back">Back</span></button>
+    <h2 class="section-title">👤 <span data-i18n="account">Account</span></h2>
+    <div id="accountGuest" class="card stack">
+      <p class="muted" data-i18n="accountHint">Log in to save your profile, see your orders and keep loyalty points on the server. Guest checkout still works.</p>
+      <div class="row-gap">
+        <button id="showLoginBtn" class="pill-btn" type="button" data-i18n="login">Log in</button>
+        <button id="showRegisterBtn" class="pill-btn" type="button" data-i18n="register">Register</button>
+      </div>
+      <form id="loginForm" class="stack">
+        <input id="loginEmail" type="email" required placeholder="Email" autocomplete="email">
+        <input id="loginPassword" type="password" required data-i18n-ph="password" placeholder="Password" autocomplete="current-password">
+        <button class="primary-btn" type="submit" data-i18n="login">Log in</button>
+      </form>
+      <form id="registerForm" class="stack hidden">
+        <input id="regName" type="text" maxlength="80" data-i18n-ph="fullName" placeholder="Full name" autocomplete="name">
+        <input id="regEmail" type="email" required placeholder="Email" autocomplete="email">
+        <input id="regPassword" type="password" required minlength="6" data-i18n-ph="password" placeholder="Password (6+ characters)" autocomplete="new-password">
+        <input id="regPhone" type="tel" maxlength="30" data-i18n-ph="phone" placeholder="Phone number" autocomplete="tel">
+        <textarea id="regAddress" rows="2" maxlength="300" data-i18n-ph="address" placeholder="Delivery address"></textarea>
+        <button class="primary-btn" type="submit" data-i18n="register">Register</button>
+      </form>
+      <p id="accountMsg" class="muted"></p>
+    </div>
+    <div id="accountPanel" class="hidden">
+      <div class="card stack">
+        <div class="row-between"><strong id="accountEmail"></strong><span id="accountRole" class="chip"></span></div>
+        <div class="row-between"><span>⭐ <span data-i18n="loyalty">Loyalty points</span></span><strong id="accountLoyalty">0</strong></div>
+        <form id="profileForm" class="stack">
+          <input id="profileName" type="text" maxlength="80" data-i18n-ph="fullName" placeholder="Full name">
+          <input id="profilePhone" type="tel" maxlength="30" data-i18n-ph="phone" placeholder="Phone number">
+          <textarea id="profileAddress" rows="2" maxlength="300" data-i18n-ph="address" placeholder="Delivery address"></textarea>
+          <button class="primary-btn" type="submit" data-i18n="saveProfile">Save profile</button>
+        </form>
+        <p id="profileMsg" class="muted"></p>
+        <button id="logoutBtn" class="pill-btn" type="button" data-i18n="logout">Log out</button>
+      </div>
+      <h3 class="section-title" data-i18n="myOrders">My orders</h3>
+      <div id="myOrdersList" class="stack"></div>
+      <p id="myOrdersEmpty" class="empty hidden" data-i18n="noOrders">No past orders.</p>
+    </div>
+  </section>
+
+  <!-- ============ RESTAURANT OWNER ============ -->
+  <section id="view-owner" class="view hidden">
+    <button id="ownerBackBtn" class="ghost-btn" type="button">← <span data-i18n="back">Back</span></button>
+    <h2 class="section-title">🏪 <span data-i18n="ownerPanel">Restaurant owner panel</span></h2>
+    <div id="ownerLoginCard" class="card stack">
+      <p class="muted" data-i18n="ownerHint">Demo owner logins (password owner123):</p>
+      <div id="ownerDemoList" class="stack"></div>
+      <form id="ownerLoginForm" class="stack">
+        <input id="ownerEmail" type="email" required placeholder="owner@shwe-myanmar-kitchen.demo" autocomplete="email">
+        <input id="ownerPassword" type="password" required placeholder="owner123" autocomplete="current-password">
+        <button class="primary-btn" type="submit" data-i18n="login">Log in</button>
+      </form>
+      <p id="ownerMsg" class="muted"></p>
+    </div>
+    <div id="ownerPanel" class="hidden">
+      <div class="card stack">
+        <div class="row-between"><strong id="ownerRestName"></strong>
+          <button id="ownerRefreshBtn" class="pill-btn" type="button">↻ <span data-i18n="refresh">Refresh</span></button></div>
+        <label class="check"><input id="ownerOpenToggle" type="checkbox"> <span data-i18n="isOpen">Open for orders</span></label>
+        <p id="ownerPanelMsg" class="muted"></p>
+      </div>
+      <div class="card stack">
+        <h3 data-i18n="analytics">Analytics</h3>
+        <div id="ownerAnalyticsTotals" class="stat-row"></div>
+        <h4 data-i18n="salesByDay">Sales by day (14 days)</h4>
+        <div id="ownerChartByDay" class="chart"></div>
+      </div>
+      <div class="card stack">
+        <h3 data-i18n="orders">Orders</h3>
+        <div id="ownerOrders" class="stack"></div>
+      </div>
+      <form id="ownerMenuForm" class="card stack">
+        <h3 data-i18n="menuCrud">Add / edit menu item</h3>
+        <input id="omId" type="hidden">
+        <input id="omName" type="text" maxlength="100" required data-i18n-ph="itemNamePh" placeholder="Item name">
+        <textarea id="omDesc" rows="2" maxlength="300" data-i18n-ph="description" placeholder="Description"></textarea>
+        <div class="row-gap">
+          <label><span data-i18n="price">Price £</span><input id="omPrice" type="number" step="0.01" min="0" required></label>
+          <input id="omCategory" type="text" maxlength="60" placeholder="Category">
+          <input id="omEmoji" type="text" maxlength="8" placeholder="Emoji">
+        </div>
+        <label class="check"><input id="omVeg" type="checkbox"> 🌱 <span data-i18n="vegetarian">Vegetarian</span></label>
+        <label class="check"><input id="omAvailable" type="checkbox" checked> <span data-i18n="available">Available</span></label>
+        <div class="row-gap">
+          <button class="primary-btn" type="submit" data-i18n="saveItem">Save item</button>
+          <button id="omResetBtn" class="ghost-btn" type="button" data-i18n="clearForm">Clear form</button>
+        </div>
+      </form>
+      <div class="card stack"><h3 data-i18n="allMenuItems">All menu items</h3><div id="ownerMenuList" class="stack"></div></div>
+    </div>
+  </section>
+
+</main>
+
+<!-- ============ CHAT DRAWER ============ -->
+<div id="chatPanel" class="chat-panel hidden" role="dialog" aria-label="Chat">
+  <div class="chat-head">
+    <strong id="chatTitle">Chat</strong>
+    <button id="chatCloseBtn" class="icon-btn" type="button" aria-label="Close chat">✕</button>
+  </div>
+  <div id="chatMessages" class="chat-messages"></div>
+  <div class="chat-input-row">
+    <input id="chatInput" type="text" maxlength="1000" data-i18n-ph="chatPh" placeholder="Type a message…">
+    <button id="chatSendBtn" class="primary-btn" type="button" data-i18n="send">Send</button>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<nav class="bottom-nav">
+  <button id="navHome" class="nav-btn active" type="button">🏠<span data-i18n="home">Home</span></button>
+  <button id="navCart" class="nav-btn" type="button">🛒<span data-i18n="cart">Cart</span><span id="cartBadge" class="badge hidden">0</span></button>
+  <button id="navOrders" class="nav-btn" type="button">🧾<span data-i18n="orders">Orders</span></button>
+  <button id="navMore" class="nav-btn" type="button">☰<span data-i18n="more">More</span></button>
+</nav>
+
+<footer class="footer">Linn Eats · demo payment only · <span data-i18n="footerNote">Made with ❤️</span></footer>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<script src="app.js"></script>
+</body>
+</html>

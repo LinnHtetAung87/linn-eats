@@ -1,0 +1,678 @@
+'use strict';
+/* Linn Eats REST-ish API. One endpoint, action via ?action= (or body.action).
+ *
+ * Public:
+ *   GET  ?action=status                          -> {configured, admin_configured}
+ *   GET  ?action=restaurants                     -> restaurants, each with menu[]
+ *   GET  ?action=menu&restaurant_id=N            -> menu items for one restaurant
+ *   GET  ?action=promos                          -> active promo codes
+ *   POST ?action=order                           -> place order (prices re-checked in DB)
+ *   GET  ?action=order&id=N                      -> one order + items (tracking)
+ *   GET  ?action=reviews&restaurant_id=N         -> reviews for a restaurant
+ *   POST ?action=review                          -> add review {restaurant_id,author,rating,comment}
+ *   GET  ?action=messages&order_id=N             -> chat thread (or restaurant_id=N)
+ *   POST ?action=message                         -> send chat msg, returns canned reply too
+ *   GET  ?action=notifications[&order_id=N]      -> latest notifications
+ *   POST ?action=notification_read {id}          -> mark read
+ * Accounts (Authorization: Bearer <token>):
+ *   POST ?action=register {email,password,name,phone,address}
+ *   POST ?action=login {email,password}  POST ?action=logout
+ *   GET  ?action=me   POST ?action=profile_update {name,phone,address}
+ *   GET  ?action=my_orders
+ * Restaurant owners (role=owner; demo owner@<slug>.demo / owner123):
+ *   GET  ?action=owner_dashboard  GET ?action=owner_orders
+ *   POST ?action=owner_order_status {id,status,rider_name?}
+ *   POST/DELETE ?action=owner_menu_item   POST ?action=owner_restaurant {is_open,...}
+ *   GET  ?action=owner_analytics
+ * Email/SMS are queued only (email_queue/sms_queue) until a provider is
+ * configured — admin reads them via ?action=admin_queues. Nothing is faked
+ * as sent.
+ * Admin / rider (header x-admin-password, fails closed if ADMIN_PASSWORD unset):
+ *   GET  ?action=orders[&status=ready]           -> all orders + items
+ *   POST ?action=order_status {id,status,rider_name?}
+ *   POST ?action=admin_restaurant {id?,name,cuisine,...}   (upsert)
+ *   DELETE ?action=admin_restaurant&id=N
+ *   POST ?action=admin_menu_item {id?,restaurant_id,name,price,...} (upsert)
+ *   DELETE ?action=admin_menu_item&id=N
+ *   GET  ?action=analytics                       -> sales by day / restaurant, totals
+ *
+ * If DATABASE_URL is unset every action except status returns
+ * 503 {configured:false,...} so the frontend can fall back to bundled seeds.
+ * All queries are parameterised; inputs are validated before use. */
+
+const D = require('./_delivery');
+
+async function fetchRestaurantsWithMenu(db) {
+  const rests = await db.query('SELECT * FROM restaurants ORDER BY rating DESC, id');
+  const items = await db.query('SELECT * FROM menu_items ORDER BY restaurant_id, category, id');
+  const byRest = new Map();
+  for (const m of items.rows) {
+    if (!byRest.has(m.restaurant_id)) byRest.set(m.restaurant_id, []);
+    byRest.get(m.restaurant_id).push(D.mapMenuItem(m));
+  }
+  return rests.rows.map((r) => ({ ...D.mapRestaurant(r), menu: byRest.get(r.id) || [] }));
+}
+
+async function fetchOrder(db, id) {
+  const { rows } = await db.query(
+    `SELECT o.*, r.name AS restaurant_name, r.lat AS restaurant_lat, r.lng AS restaurant_lng, r.area AS restaurant_area FROM orders o
+     LEFT JOIN restaurants r ON r.id = o.restaurant_id WHERE o.id = $1`, [id]);
+  if (!rows.length) return null;
+  const items = await db.query('SELECT * FROM order_items WHERE order_id = $1 ORDER BY id', [id]);
+  return D.mapOrder(rows[0], items.rows.map((i) => ({
+    id: i.id, menu_item_id: i.menu_item_id, name: i.name, price: Number(i.price), qty: i.qty,
+  })));
+}
+
+async function fetchOrders(db, status, filters) {
+  const params = [];
+  const clauses = [];
+  if (status && D.ORDER_STATUSES.includes(status)) { params.push(status); clauses.push(`o.status = $${params.length}`); }
+  if (filters && filters.restaurant_id) { params.push(filters.restaurant_id); clauses.push(`o.restaurant_id = $${params.length}`); }
+  if (filters && filters.user_id) { params.push(filters.user_id); clauses.push(`o.user_id = $${params.length}`); }
+  const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
+  const { rows } = await db.query(
+    `SELECT o.*, r.name AS restaurant_name, r.lat AS restaurant_lat, r.lng AS restaurant_lng, r.area AS restaurant_area FROM orders o
+     LEFT JOIN restaurants r ON r.id = o.restaurant_id ${where}
+     ORDER BY o.created_at DESC LIMIT 200`, params);
+  if (!rows.length) return [];
+  const ids = rows.map((r) => r.id);
+  const items = await db.query(
+    'SELECT * FROM order_items WHERE order_id = ANY($1::int[]) ORDER BY id', [ids]);
+  const byOrder = new Map();
+  for (const i of items.rows) {
+    if (!byOrder.has(i.order_id)) byOrder.set(i.order_id, []);
+    byOrder.get(i.order_id).push({ id: i.id, menu_item_id: i.menu_item_id, name: i.name, price: Number(i.price), qty: i.qty });
+  }
+  return rows.map((o) => D.mapOrder(o, byOrder.get(o.id) || []));
+}
+
+async function notify(db, orderId, title, body, userId) {
+  await db.query('INSERT INTO notifications (order_id, title, body, user_id) VALUES ($1,$2,$3,$4)',
+    [orderId || null, title, body || '', userId || null]);
+}
+/* In-app notification + queued email/SMS rows. Queues are honest: status
+   says no provider is configured; nothing is marked sent. */
+async function notifyOrder(db, order, title, body) {
+  const userId = order.user_id || null;
+  await notify(db, order.id, title, body, userId);
+  let email = null;
+  if (userId) {
+    const u = await db.query('SELECT email FROM users WHERE id = $1', [userId]);
+    if (u.rows.length) email = u.rows[0].email;
+  }
+  if (email) {
+    await db.query(
+      `INSERT INTO email_queue (user_id, order_id, to_email, subject, body, status)
+       VALUES ($1,$2,$3,$4,$5,'queued — no mail provider configured')`,
+      [userId, order.id, email, `Linn Eats: ${title}`, body || '']);
+  }
+  if (order.phone) {
+    await db.query(
+      `INSERT INTO sms_queue (user_id, order_id, to_phone, body, status)
+       VALUES ($1,$2,$3,$4,'queued — no SMS provider configured')`,
+      [userId, order.id, order.phone, `${title} — ${body || ''}`.trim()]);
+  }
+}
+
+/* Shared with api/mcp.js */
+async function updateOrderStatus(db, id, status, riderName) {
+  const { rows } = await db.query('SELECT * FROM orders WHERE id = $1', [id]);
+  if (!rows.length) return { error: 'order not found', code: 404 };
+  const current = rows[0].status;
+  if (status !== current && !(D.TRANSITIONS[current] || []).includes(status)) {
+    return { error: `cannot move order from ${current} to ${status}`, code: 409 };
+  }
+  await db.query(
+    `UPDATE orders SET status = $1,
+       rider_name = COALESCE($2, rider_name), updated_at = now() WHERE id = $3`,
+    [status, riderName || null, id]);
+  const labels = {
+    preparing: 'Your order is being prepared 🍳',
+    ready: 'Your order is ready for pickup 🛍️',
+    on_the_way: 'Your rider is on the way 🛵',
+    delivered: 'Delivered — enjoy your meal! 😋',
+    cancelled: 'Your order was cancelled',
+  };
+  const order = await fetchOrder(db, id);
+  if (labels[status] && status !== current) {
+    await notifyOrder(db, { ...rows[0], ...order }, `Order #${id}`, labels[status]);
+  }
+  return { order };
+}
+
+async function analytics(db, restaurantId) {
+  const rid = restaurantId || null;
+  const byDay = await db.query(
+    `SELECT to_char(date_trunc('day', created_at), 'YYYY-MM-DD') AS day,
+            COUNT(*)::int AS orders, COALESCE(SUM(total),0)::float AS sales
+     FROM orders WHERE status <> 'cancelled'
+       AND created_at >= now() - interval '14 days'
+       AND ($1::int IS NULL OR restaurant_id = $1)
+     GROUP BY 1 ORDER BY 1`, [rid]);
+  const byRest = await db.query(
+    `SELECT COALESCE(r.name,'(deleted)') AS restaurant,
+            COUNT(*)::int AS orders, COALESCE(SUM(o.total),0)::float AS sales
+     FROM orders o LEFT JOIN restaurants r ON r.id = o.restaurant_id
+     WHERE o.status <> 'cancelled' AND ($1::int IS NULL OR o.restaurant_id = $1)
+     GROUP BY 1 ORDER BY sales DESC`, [rid]);
+  const totals = await db.query(
+    `SELECT COUNT(*)::int AS orders,
+            COALESCE(SUM(total) FILTER (WHERE status <> 'cancelled'),0)::float AS sales,
+            COALESCE(AVG(total) FILTER (WHERE status <> 'cancelled'),0)::float AS avg_order
+     FROM orders WHERE ($1::int IS NULL OR restaurant_id = $1)`, [rid]);
+  const byStatus = await db.query(
+    `SELECT status, COUNT(*)::int AS n FROM orders
+     WHERE ($1::int IS NULL OR restaurant_id = $1) GROUP BY status ORDER BY status`, [rid]);
+  return {
+    sales_by_day: byDay.rows.map((r) => ({ day: r.day, orders: r.orders, sales: D.round2(r.sales) })),
+    sales_by_restaurant: byRest.rows.map((r) => ({ restaurant: r.restaurant, orders: r.orders, sales: D.round2(r.sales) })),
+    totals: {
+      orders: totals.rows[0].orders,
+      sales: D.round2(totals.rows[0].sales),
+      avg_order: D.round2(totals.rows[0].avg_order),
+    },
+    orders_by_status: byStatus.rows,
+  };
+}
+
+function requireAdmin(req, res) {
+  if (!D.adminConfigured()) {
+    D.sendJson(res, 503, { configured: true, admin_configured: false, error: 'ADMIN_PASSWORD is not set on the server' });
+    return false;
+  }
+  if (!D.checkPassword(req)) {
+    D.sendJson(res, 401, { error: 'unauthorized: wrong or missing x-admin-password' });
+    return false;
+  }
+  return true;
+}
+
+async function requireUser(db, req, res) {
+  const user = await D.userFromRequest(db, req);
+  if (!user) { D.sendJson(res, 401, { error: 'unauthorized: login required' }); return null; }
+  return user;
+}
+async function requireOwner(db, req, res) {
+  const user = await requireUser(db, req, res);
+  if (!user) return null;
+  if (user.role !== 'owner' || !user.restaurant_id) {
+    D.sendJson(res, 403, { error: 'forbidden: restaurant owner account required' });
+    return null;
+  }
+  return user;
+}
+function coord(v, min, max) {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= min && n <= max ? n : null;
+}
+
+async function handler(req, res) {
+  const q = D.queryParams(req);
+  let action = q.get('action') || '';
+  const method = (req.method || 'GET').toUpperCase();
+  let body = {};
+  if (method !== 'GET' && method !== 'DELETE') {
+    body = await D.readBody(req);
+    if (body === null) return D.sendJson(res, 400, { error: 'invalid JSON body' });
+    if (!action && typeof body.action === 'string') action = body.action;
+  }
+
+  if (action === 'status' || action === '') {
+    return D.sendJson(res, 200, {
+      ok: true, app: 'linn-eats',
+      configured: D.isConfigured(), admin_configured: D.adminConfigured(),
+      accounts: true, email_provider_configured: false, sms_provider_configured: false,
+    });
+  }
+  if (!D.isConfigured()) {
+    return D.sendJson(res, 503, {
+      configured: false,
+      error: 'DATABASE_URL is not set; showing bundled demo data',
+    });
+  }
+
+  const db = D.getPool();
+  try {
+    await D.ensureSchema();
+
+    switch (action) {
+      case 'register': {
+        const email = D.str(body.email, 160).toLowerCase();
+        const password = typeof body.password === 'string' ? body.password : '';
+        if (!D.validEmail(email)) return D.sendJson(res, 400, { error: 'valid email required' });
+        if (password.length < 6) return D.sendJson(res, 400, { error: 'password must be at least 6 characters' });
+        const existing = await db.query('SELECT id FROM users WHERE email = $1', [email]);
+        if (existing.rows.length) return D.sendJson(res, 409, { error: 'email already registered — please log in' });
+        const ins = await db.query(
+          `INSERT INTO users (email, password_hash, name, phone, address, role)
+           VALUES ($1,$2,$3,$4,$5,'customer') RETURNING *`,
+          [email, D.hashPassword(password), D.str(body.name, 80), D.str(body.phone, 30), D.str(body.address, 300)]);
+        const token = await D.createSession(db, ins.rows[0].id);
+        return D.sendJson(res, 201, { configured: true, token, user: D.mapUser(ins.rows[0]) });
+      }
+      case 'login': {
+        const email = D.str(body.email, 160).toLowerCase();
+        const password = typeof body.password === 'string' ? body.password : '';
+        const { rows } = await db.query('SELECT * FROM users WHERE email = $1', [email]);
+        if (!rows.length || !D.verifyPassword(password, rows[0].password_hash)) {
+          return D.sendJson(res, 401, { error: 'invalid email or password' });
+        }
+        const token = await D.createSession(db, rows[0].id);
+        return D.sendJson(res, 200, { configured: true, token, user: D.mapUser(rows[0]) });
+      }
+      case 'logout': {
+        const token = D.bearerToken(req);
+        if (token) await db.query('DELETE FROM sessions WHERE token_hash = $1', [D.hashToken(token)]);
+        return D.sendJson(res, 200, { configured: true, ok: true });
+      }
+      case 'me': {
+        const user = await requireUser(db, req, res); if (!user) return;
+        return D.sendJson(res, 200, { configured: true, user: D.mapUser(user) });
+      }
+      case 'profile_update': {
+        const user = await requireUser(db, req, res); if (!user) return;
+        const { rows } = await db.query(
+          `UPDATE users SET name=$1, phone=$2, address=$3, updated_at=now()
+           WHERE id=$4 RETURNING *`,
+          [D.str(body.name, 80), D.str(body.phone, 30), D.str(body.address, 300), user.id]);
+        return D.sendJson(res, 200, { configured: true, user: D.mapUser(rows[0]) });
+      }
+      case 'my_orders': {
+        const user = await requireUser(db, req, res); if (!user) return;
+        return D.sendJson(res, 200, {
+          configured: true, user: D.mapUser(user),
+          orders: await fetchOrders(db, null, { user_id: user.id }),
+        });
+      }
+      case 'restaurants': {
+        return D.sendJson(res, 200, { configured: true, restaurants: await fetchRestaurantsWithMenu(db) });
+      }
+      case 'menu': {
+        const rid = D.posInt(q.get('restaurant_id'));
+        if (!rid) return D.sendJson(res, 400, { error: 'restaurant_id required' });
+        const { rows } = await db.query(
+          'SELECT * FROM menu_items WHERE restaurant_id = $1 ORDER BY category, id', [rid]);
+        return D.sendJson(res, 200, { configured: true, menu: rows.map(D.mapMenuItem) });
+      }
+      case 'promos': {
+        const { rows } = await db.query(
+          'SELECT code, kind, value, description FROM promos WHERE active ORDER BY code');
+        return D.sendJson(res, 200, {
+          configured: true,
+          promos: rows.map((p) => ({ code: p.code, kind: p.kind, value: Number(p.value), description: p.description })),
+        });
+      }
+      case 'order': {
+        if (method === 'GET') {
+          const id = D.posInt(q.get('id'));
+          if (!id) return D.sendJson(res, 400, { error: 'id required' });
+          const order = await fetchOrder(db, id);
+          if (!order) return D.sendJson(res, 404, { error: 'order not found' });
+          return D.sendJson(res, 200, { configured: true, order });
+        }
+        /* POST: place order. Prices/fees are recomputed from the DB. */
+        const restaurantId = D.posInt(body.restaurant_id);
+        const name = D.str(body.customer_name, 80);
+        const phone = D.str(body.phone, 30);
+        const address = D.str(body.address, 300);
+        const payment = body.payment_method === 'cash' ? 'cash' : 'card';
+        const distanceKm = Math.min(30, Math.max(0, Number(body.distance_km) || 2));
+        const promoCode = D.str(body.promo_code, 30).toUpperCase() || null;
+        const customerLat = coord(body.customer_lat, -90, 90);
+        const customerLng = coord(body.customer_lng, -180, 180);
+        let accountUser = null;
+        if (D.bearerToken(req)) {
+          accountUser = await D.userFromRequest(db, req);
+          if (!accountUser) return D.sendJson(res, 401, { error: 'session expired — log in again or continue as guest' });
+        }
+        let scheduledFor = null;
+        if (body.scheduled_for) {
+          const d = new Date(body.scheduled_for);
+          if (Number.isNaN(d.getTime())) return D.sendJson(res, 400, { error: 'invalid scheduled_for' });
+          scheduledFor = d.toISOString();
+        }
+        if (!restaurantId || !name || !phone || !address) {
+          return D.sendJson(res, 400, { error: 'restaurant_id, customer_name, phone and address are required' });
+        }
+        if (!Array.isArray(body.items) || body.items.length === 0 || body.items.length > 50) {
+          return D.sendJson(res, 400, { error: 'items must be a non-empty array' });
+        }
+        const wanted = new Map();
+        for (const it of body.items) {
+          const mid = D.posInt(it && it.menu_item_id);
+          const qty = D.posInt(it && it.qty);
+          if (!mid || !qty || qty > 50) return D.sendJson(res, 400, { error: 'each item needs menu_item_id and qty 1-50' });
+          wanted.set(mid, (wanted.get(mid) || 0) + qty);
+        }
+        const rest = await db.query('SELECT * FROM restaurants WHERE id = $1', [restaurantId]);
+        if (!rest.rows.length) return D.sendJson(res, 404, { error: 'restaurant not found' });
+        if (rest.rows[0].is_open === false) return D.sendJson(res, 409, { error: 'restaurant is closed' });
+        const menuRows = await db.query(
+          'SELECT * FROM menu_items WHERE restaurant_id = $1 AND id = ANY($2::int[])',
+          [restaurantId, [...wanted.keys()]]);
+        if (menuRows.rows.length !== wanted.size) {
+          return D.sendJson(res, 400, { error: 'some items do not belong to this restaurant' });
+        }
+        let subtotal = 0;
+        const lines = menuRows.rows.map((m) => {
+          const qty = wanted.get(m.id);
+          subtotal += Number(m.price) * qty;
+          return { menu_item_id: m.id, name: m.name, price: Number(m.price), qty };
+        });
+        subtotal = D.round2(subtotal);
+        let promo = null;
+        if (promoCode) {
+          const p = await db.query('SELECT * FROM promos WHERE code = $1 AND active', [promoCode]);
+          if (!p.rows.length) return D.sendJson(res, 400, { error: `promo code ${promoCode} is not valid` });
+          promo = { kind: p.rows[0].kind, value: Number(p.rows[0].value) };
+        }
+        const fee = D.deliveryFeeFor(Number(rest.rows[0].delivery_fee), distanceKm);
+        const priced = D.applyPromo(subtotal, fee, promo);
+        const points = Math.floor(priced.total);
+        const ins = await db.query(
+          `INSERT INTO orders (restaurant_id, customer_name, phone, address, payment_method,
+             scheduled_for, status, subtotal, discount, delivery_fee, total, promo_code,
+             distance_km, loyalty_points, user_id, customer_lat, customer_lng)
+           VALUES ($1,$2,$3,$4,$5,$6,'placed',$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
+          [restaurantId, name, phone, address, payment, scheduledFor, subtotal,
+           priced.discount, priced.delivery_fee, priced.total, promoCode, distanceKm, points,
+           accountUser ? accountUser.id : null, customerLat, customerLng]);
+        const orderId = ins.rows[0].id;
+        for (const line of lines) {
+          await db.query(
+            'INSERT INTO order_items (order_id, menu_item_id, name, price, qty) VALUES ($1,$2,$3,$4,$5)',
+            [orderId, line.menu_item_id, line.name, line.price, line.qty]);
+        }
+        let loyaltyBalance = null;
+        if (accountUser) {
+          const upd = await db.query(
+            'UPDATE users SET loyalty_points = loyalty_points + $1, updated_at=now() WHERE id=$2 RETURNING loyalty_points',
+            [points, accountUser.id]);
+          loyaltyBalance = upd.rows[0].loyalty_points;
+        }
+        const placedOrder = await fetchOrder(db, orderId);
+        await notifyOrder(db, placedOrder, `Order #${orderId} placed 🎉`,
+          `${rest.rows[0].name} · £${priced.total.toFixed(2)} · +${points} loyalty points`);
+        return D.sendJson(res, 201, {
+          configured: true, order: placedOrder, loyalty_balance: loyaltyBalance,
+          notification_channels: {
+            in_app: true,
+            email: accountUser ? 'queued — no mail provider configured' : 'no account email (guest checkout)',
+            sms: 'queued — no SMS provider configured',
+          },
+        });
+      }
+      case 'orders': {
+        if (!requireAdmin(req, res)) return;
+        return D.sendJson(res, 200, { configured: true, orders: await fetchOrders(db, q.get('status')) });
+      }
+      case 'order_status': {
+        if (!requireAdmin(req, res)) return;
+        const id = D.posInt(body.id);
+        const status = D.str(body.status, 30);
+        if (!id || !D.ORDER_STATUSES.includes(status)) {
+          return D.sendJson(res, 400, { error: `id and status (${D.ORDER_STATUSES.join('|')}) required` });
+        }
+        const result = await updateOrderStatus(db, id, status, D.str(body.rider_name, 80) || null);
+        if (result.error) return D.sendJson(res, result.code || 400, { error: result.error });
+        return D.sendJson(res, 200, { configured: true, order: result.order });
+      }
+      case 'reviews': {
+        const rid = D.posInt(q.get('restaurant_id'));
+        if (!rid) return D.sendJson(res, 400, { error: 'restaurant_id required' });
+        const { rows } = await db.query(
+          'SELECT * FROM reviews WHERE restaurant_id = $1 ORDER BY created_at DESC LIMIT 100', [rid]);
+        return D.sendJson(res, 200, { configured: true, reviews: rows });
+      }
+      case 'review': {
+        const rid = D.posInt(body.restaurant_id);
+        const rating = D.posInt(body.rating);
+        const author = D.str(body.author, 60) || 'Guest';
+        const comment = D.str(body.comment, 500);
+        if (!rid || !rating || rating > 5) return D.sendJson(res, 400, { error: 'restaurant_id and rating 1-5 required' });
+        const { rows } = await db.query(
+          `INSERT INTO reviews (restaurant_id, author, rating, comment)
+           VALUES ($1,$2,$3,$4) RETURNING *`, [rid, author, rating, comment]);
+        /* Keep the restaurant's headline rating roughly in sync. */
+        await db.query(
+          `UPDATE restaurants SET rating = LEAST(5, GREATEST(1,
+             (SELECT ROUND(AVG(rating)::numeric, 1) FROM reviews WHERE restaurant_id = $1)))
+           WHERE id = $1 AND (SELECT COUNT(*) FROM reviews WHERE restaurant_id = $1) >= 3`, [rid]);
+        return D.sendJson(res, 201, { configured: true, review: rows[0] });
+      }
+      case 'messages': {
+        const oid = D.posInt(q.get('order_id'));
+        const rid = D.posInt(q.get('restaurant_id'));
+        if (!oid && !rid) return D.sendJson(res, 400, { error: 'order_id or restaurant_id required' });
+        const { rows } = oid
+          ? await db.query('SELECT * FROM messages WHERE order_id = $1 ORDER BY created_at, id LIMIT 200', [oid])
+          : await db.query('SELECT * FROM messages WHERE restaurant_id = $1 AND order_id IS NULL ORDER BY created_at, id LIMIT 200', [rid]);
+        return D.sendJson(res, 200, { configured: true, messages: rows });
+      }
+      case 'message': {
+        const oid = D.posInt(body.order_id);
+        const rid = D.posInt(body.restaurant_id);
+        const text = D.str(body.body, 1000);
+        const sender = ['customer', 'restaurant', 'rider'].includes(body.sender) ? body.sender : 'customer';
+        if (!text || (!oid && !rid)) return D.sendJson(res, 400, { error: 'body and order_id or restaurant_id required' });
+        const ins = await db.query(
+          'INSERT INTO messages (order_id, restaurant_id, sender, body) VALUES ($1,$2,$3,$4) RETURNING *',
+          [oid, rid, sender, text]);
+        let reply = null;
+        if (sender === 'customer') {
+          const canned = D.CANNED_REPLIES[Math.floor(Math.random() * D.CANNED_REPLIES.length)];
+          const r = await db.query(
+            'INSERT INTO messages (order_id, restaurant_id, sender, body) VALUES ($1,$2,$3,$4) RETURNING *',
+            [oid, rid, oid ? 'rider' : 'restaurant', canned]);
+          reply = r.rows[0];
+        }
+        return D.sendJson(res, 201, { configured: true, message: ins.rows[0], reply });
+      }
+      case 'notifications': {
+        const oid = D.posInt(q.get('order_id'));
+        const me = D.bearerToken(req) ? await D.userFromRequest(db, req) : null;
+        let rows;
+        if (oid) {
+          ({ rows } = await db.query(
+            'SELECT * FROM notifications WHERE order_id = $1 ORDER BY created_at DESC LIMIT 50', [oid]));
+        } else if (me) {
+          ({ rows } = await db.query(
+            'SELECT * FROM notifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50', [me.id]));
+        } else {
+          ({ rows } = await db.query(
+            'SELECT * FROM notifications WHERE user_id IS NULL ORDER BY created_at DESC LIMIT 50'));
+        }
+        return D.sendJson(res, 200, { configured: true, notifications: rows });
+      }
+      case 'notification_read': {
+        const id = D.posInt(body.id);
+        if (!id) return D.sendJson(res, 400, { error: 'id required' });
+        const me = D.bearerToken(req) ? await D.userFromRequest(db, req) : null;
+        if (me) {
+          await db.query('UPDATE notifications SET is_read = TRUE WHERE id = $1 AND user_id = $2', [id, me.id]);
+        } else {
+          await db.query('UPDATE notifications SET is_read = TRUE WHERE id = $1 AND user_id IS NULL', [id]);
+        }
+        return D.sendJson(res, 200, { configured: true, ok: true });
+      }
+      case 'admin_restaurant': {
+        if (!requireAdmin(req, res)) return;
+        if (method === 'DELETE') {
+          const id = D.posInt(q.get('id'));
+          if (!id) return D.sendJson(res, 400, { error: 'id required' });
+          await db.query('DELETE FROM restaurants WHERE id = $1', [id]);
+          return D.sendJson(res, 200, { configured: true, ok: true, deleted: id });
+        }
+        const name = D.str(body.name, 100);
+        if (!name) return D.sendJson(res, 400, { error: 'name required' });
+        const vals = [
+          name, D.str(body.cuisine, 60) || 'Mixed',
+          Math.min(5, Math.max(1, Number(body.rating) || 4.5)),
+          Math.min(180, Math.max(5, Math.round(Number(body.delivery_mins) || 30))),
+          D.money(body.delivery_fee) ?? 1.49,
+          D.str(body.emoji, 8) || '🍽️',
+          D.str(body.gradient, 120) || 'linear-gradient(135deg,#f97316,#dc2626)',
+          D.str(body.description, 300),
+          body.is_open !== false,
+        ];
+        const id = D.posInt(body.id);
+        const { rows } = id
+          ? await db.query(
+              `UPDATE restaurants SET name=$1, cuisine=$2, rating=$3, delivery_mins=$4,
+                 delivery_fee=$5, emoji=$6, gradient=$7, description=$8, is_open=$9
+               WHERE id=$10 RETURNING *`, [...vals, id])
+          : await db.query(
+              `INSERT INTO restaurants (name, cuisine, rating, delivery_mins, delivery_fee, emoji, gradient, description, is_open)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`, vals);
+        if (!rows.length) return D.sendJson(res, 404, { error: 'restaurant not found' });
+        return D.sendJson(res, id ? 200 : 201, { configured: true, restaurant: D.mapRestaurant(rows[0]) });
+      }
+      case 'admin_menu_item': {
+        if (!requireAdmin(req, res)) return;
+        if (method === 'DELETE') {
+          const id = D.posInt(q.get('id'));
+          if (!id) return D.sendJson(res, 400, { error: 'id required' });
+          await db.query('DELETE FROM menu_items WHERE id = $1', [id]);
+          return D.sendJson(res, 200, { configured: true, ok: true, deleted: id });
+        }
+        const rid = D.posInt(body.restaurant_id);
+        const name = D.str(body.name, 100);
+        const price = D.money(body.price);
+        if (!rid || !name || price === null) {
+          return D.sendJson(res, 400, { error: 'restaurant_id, name and valid price required' });
+        }
+        const vals = [
+          rid, name, D.str(body.description, 300), price,
+          D.str(body.category, 60) || 'Mains', D.str(body.emoji, 8) || '🍽️',
+          !!body.is_veg, body.available !== false,
+        ];
+        const id = D.posInt(body.id);
+        const { rows } = id
+          ? await db.query(
+              `UPDATE menu_items SET restaurant_id=$1, name=$2, description=$3, price=$4,
+                 category=$5, emoji=$6, is_veg=$7, available=$8 WHERE id=$9 RETURNING *`,
+              [...vals, id])
+          : await db.query(
+              `INSERT INTO menu_items (restaurant_id, name, description, price, category, emoji, is_veg, available)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`, vals);
+        if (!rows.length) return D.sendJson(res, 404, { error: 'menu item not found' });
+        return D.sendJson(res, id ? 200 : 201, { configured: true, menu_item: D.mapMenuItem(rows[0]) });
+      }
+      case 'analytics': {
+        if (!requireAdmin(req, res)) return;
+        return D.sendJson(res, 200, { configured: true, analytics: await analytics(db) });
+      }
+
+      case 'owner_dashboard': {
+        const owner = await requireOwner(db, req, res); if (!owner) return;
+        const rests = await fetchRestaurantsWithMenu(db);
+        const restaurant = rests.find((r) => r.id === owner.restaurant_id) || null;
+        return D.sendJson(res, 200, {
+          configured: true, user: D.mapUser(owner), restaurant,
+          orders: await fetchOrders(db, null, { restaurant_id: owner.restaurant_id }),
+          analytics: await analytics(db, owner.restaurant_id),
+        });
+      }
+      case 'owner_orders': {
+        const owner = await requireOwner(db, req, res); if (!owner) return;
+        return D.sendJson(res, 200, {
+          configured: true,
+          orders: await fetchOrders(db, q.get('status'), { restaurant_id: owner.restaurant_id }),
+        });
+      }
+      case 'owner_order_status': {
+        const owner = await requireOwner(db, req, res); if (!owner) return;
+        const id = D.posInt(body.id);
+        const status = D.str(body.status, 30);
+        if (!id || !D.ORDER_STATUSES.includes(status)) {
+          return D.sendJson(res, 400, { error: `id and status (${D.ORDER_STATUSES.join('|')}) required` });
+        }
+        const chk = await db.query('SELECT restaurant_id FROM orders WHERE id = $1', [id]);
+        if (!chk.rows.length) return D.sendJson(res, 404, { error: 'order not found' });
+        if (chk.rows[0].restaurant_id !== owner.restaurant_id) {
+          return D.sendJson(res, 403, { error: 'forbidden: not your restaurant order' });
+        }
+        const result = await updateOrderStatus(db, id, status, D.str(body.rider_name, 80) || null);
+        if (result.error) return D.sendJson(res, result.code || 400, { error: result.error });
+        return D.sendJson(res, 200, { configured: true, order: result.order });
+      }
+      case 'owner_restaurant': {
+        const owner = await requireOwner(db, req, res); if (!owner) return;
+        const cur = await db.query('SELECT * FROM restaurants WHERE id = $1', [owner.restaurant_id]);
+        if (!cur.rows.length) return D.sendJson(res, 404, { error: 'restaurant not found' });
+        const c = cur.rows[0];
+        const { rows } = await db.query(
+          `UPDATE restaurants SET name=$1, cuisine=$2, delivery_mins=$3, delivery_fee=$4,
+             emoji=$5, description=$6, is_open=$7 WHERE id=$8 RETURNING *`,
+          [D.str(body.name, 100) || c.name, D.str(body.cuisine, 60) || c.cuisine,
+           Math.min(180, Math.max(5, Math.round(Number(body.delivery_mins) || c.delivery_mins))),
+           D.money(body.delivery_fee) ?? Number(c.delivery_fee),
+           D.str(body.emoji, 8) || c.emoji,
+           body.description === undefined ? c.description : D.str(body.description, 300),
+           body.is_open === undefined ? c.is_open : !!body.is_open,
+           owner.restaurant_id]);
+        return D.sendJson(res, 200, { configured: true, restaurant: D.mapRestaurant(rows[0]) });
+      }
+      case 'owner_menu_item': {
+        const owner = await requireOwner(db, req, res); if (!owner) return;
+        if (method === 'DELETE') {
+          const id = D.posInt(q.get('id'));
+          if (!id) return D.sendJson(res, 400, { error: 'id required' });
+          const del = await db.query(
+            'DELETE FROM menu_items WHERE id = $1 AND restaurant_id = $2 RETURNING id',
+            [id, owner.restaurant_id]);
+          if (!del.rows.length) return D.sendJson(res, 404, { error: 'menu item not found for your restaurant' });
+          return D.sendJson(res, 200, { configured: true, ok: true, deleted: id });
+        }
+        const name = D.str(body.name, 100);
+        const price = D.money(body.price);
+        if (!name || price === null) return D.sendJson(res, 400, { error: 'name and valid price required' });
+        const vals = [
+          owner.restaurant_id, name, D.str(body.description, 300), price,
+          D.str(body.category, 60) || 'Mains', D.str(body.emoji, 8) || '🍽️',
+          !!body.is_veg, body.available !== false,
+        ];
+        const id = D.posInt(body.id);
+        const { rows } = id
+          ? await db.query(
+              `UPDATE menu_items SET restaurant_id=$1, name=$2, description=$3, price=$4,
+                 category=$5, emoji=$6, is_veg=$7, available=$8
+               WHERE id=$9 AND restaurant_id=$1 RETURNING *`, [...vals, id])
+          : await db.query(
+              `INSERT INTO menu_items (restaurant_id, name, description, price, category, emoji, is_veg, available)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`, vals);
+        if (!rows.length) return D.sendJson(res, 404, { error: 'menu item not found for your restaurant' });
+        return D.sendJson(res, id ? 200 : 201, { configured: true, menu_item: D.mapMenuItem(rows[0]) });
+      }
+      case 'owner_analytics': {
+        const owner = await requireOwner(db, req, res); if (!owner) return;
+        return D.sendJson(res, 200, { configured: true, analytics: await analytics(db, owner.restaurant_id) });
+      }
+      case 'admin_queues': {
+        if (!requireAdmin(req, res)) return;
+        const emails = await db.query('SELECT * FROM email_queue ORDER BY created_at DESC LIMIT 100');
+        const sms = await db.query('SELECT * FROM sms_queue ORDER BY created_at DESC LIMIT 100');
+        return D.sendJson(res, 200, {
+          configured: true,
+          email_provider_configured: false, sms_provider_configured: false,
+          note: 'Queued only — no mail/SMS provider configured; nothing has been sent.',
+          email_queue: emails.rows, sms_queue: sms.rows,
+        });
+      }
+      default:
+        return D.sendJson(res, 400, { error: `unknown action: ${action}` });
+    }
+  } catch (err) {
+    console.error('delivery api error', err);
+    return D.sendJson(res, 500, { configured: true, error: 'server error' });
+  }
+}
+
+module.exports = handler;
+module.exports.fetchRestaurantsWithMenu = fetchRestaurantsWithMenu;
+module.exports.fetchOrder = fetchOrder;
+module.exports.fetchOrders = fetchOrders;
+module.exports.updateOrderStatus = updateOrderStatus;
+module.exports.analytics = analytics;
+module.exports.notifyOrder = notifyOrder;

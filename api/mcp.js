@@ -1,0 +1,173 @@
+'use strict';
+/* Linn Eats MCP endpoint (JSON-RPC 2.0 over POST).
+ * Methods: tools/list, tools/call, ping.
+ * Tools:
+ *   get_restaurants       (public)  all restaurants with menus
+ *   get_menu              (public)  {restaurant_id}
+ *   get_order_status      (public)  {id}
+ *   get_orders            (password) recent orders, optional {status}
+ *   get_analytics         (password) sales by day/restaurant + totals
+ *   update_order_status   (password) {id, status, rider_name?}
+ * Password = x-admin-password header vs ADMIN_PASSWORD env; fails closed
+ * (error -32001) when unset or wrong. Unknown method/tool -> -32601,
+ * bad params -> -32602, DB not configured -> -32002. */
+
+const D = require('./_delivery');
+const api = require('./delivery');
+
+const TOOLS = [
+  {
+    name: 'get_restaurants',
+    description: 'List all Linn Eats restaurants with their menus, ratings, delivery time and fee.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'get_menu',
+    description: 'Get the menu items for one restaurant.',
+    inputSchema: {
+      type: 'object',
+      properties: { restaurant_id: { type: 'integer', description: 'Restaurant id' } },
+      required: ['restaurant_id'],
+    },
+  },
+  {
+    name: 'get_order_status',
+    description: 'Get one order by id: status (placed/preparing/ready/on_the_way/delivered/cancelled), items and totals.',
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: 'integer', description: 'Order id' } },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'get_orders',
+    description: 'List recent orders (admin, requires x-admin-password header). Optional status filter.',
+    inputSchema: {
+      type: 'object',
+      properties: { status: { type: 'string', enum: D.ORDER_STATUSES } },
+    },
+  },
+  {
+    name: 'get_analytics',
+    description: 'Sales analytics: last 14 days by day, sales by restaurant, totals (admin, requires x-admin-password).',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'update_order_status',
+    description: 'Move an order to a new status (admin/rider, requires x-admin-password). Valid flow: placed -> preparing -> ready -> on_the_way -> delivered (or cancelled early).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'integer' },
+        status: { type: 'string', enum: D.ORDER_STATUSES },
+        rider_name: { type: 'string' },
+      },
+      required: ['id', 'status'],
+    },
+  },
+];
+const PASSWORD_TOOLS = new Set(['get_orders', 'get_analytics', 'update_order_status']);
+
+function rpcResult(res, id, result) {
+  D.sendJson(res, 200, { jsonrpc: '2.0', id, result });
+}
+function rpcError(res, id, code, message) {
+  D.sendJson(res, 200, { jsonrpc: '2.0', id, error: { code, message } });
+}
+function toolText(res, id, data) {
+  rpcResult(res, id, {
+    content: [{ type: 'text', text: typeof data === 'string' ? data : JSON.stringify(data, null, 2) }],
+  });
+}
+
+async function callTool(req, res, id, name, args) {
+  if (!TOOLS.some((t) => t.name === name)) {
+    return rpcError(res, id, -32601, `unknown tool: ${name}`);
+  }
+  if (PASSWORD_TOOLS.has(name)) {
+    if (!D.adminConfigured()) return rpcError(res, id, -32001, 'ADMIN_PASSWORD is not set on the server');
+    if (!D.checkPassword(req)) return rpcError(res, id, -32001, 'unauthorized: wrong or missing x-admin-password');
+  }
+  if (!D.isConfigured()) {
+    return rpcError(res, id, -32002, 'DATABASE_URL is not set (configured:false)');
+  }
+  const db = D.getPool();
+  await D.ensureSchema();
+
+  switch (name) {
+    case 'get_restaurants':
+      return toolText(res, id, { restaurants: await api.fetchRestaurantsWithMenu(db) });
+    case 'get_menu': {
+      const rid = D.posInt(args.restaurant_id);
+      if (!rid) return rpcError(res, id, -32602, 'restaurant_id (positive integer) required');
+      const { rows } = await db.query(
+        'SELECT * FROM menu_items WHERE restaurant_id = $1 ORDER BY category, id', [rid]);
+      return toolText(res, id, { restaurant_id: rid, menu: rows.map(D.mapMenuItem) });
+    }
+    case 'get_order_status': {
+      const oid = D.posInt(args.id);
+      if (!oid) return rpcError(res, id, -32602, 'id (positive integer) required');
+      const order = await api.fetchOrder(db, oid);
+      if (!order) return rpcError(res, id, -32602, `order ${oid} not found`);
+      return toolText(res, id, { order });
+    }
+    case 'get_orders': {
+      const status = typeof args.status === 'string' ? args.status : null;
+      if (status && !D.ORDER_STATUSES.includes(status)) {
+        return rpcError(res, id, -32602, `status must be one of ${D.ORDER_STATUSES.join(', ')}`);
+      }
+      return toolText(res, id, { orders: await api.fetchOrders(db, status) });
+    }
+    case 'get_analytics':
+      return toolText(res, id, { analytics: await api.analytics(db) });
+    case 'update_order_status': {
+      const oid = D.posInt(args.id);
+      const status = D.str(args.status, 30);
+      if (!oid || !D.ORDER_STATUSES.includes(status)) {
+        return rpcError(res, id, -32602, `id and status (${D.ORDER_STATUSES.join('|')}) required`);
+      }
+      const result = await api.updateOrderStatus(db, oid, status, D.str(args.rider_name, 80) || null);
+      if (result.error) return rpcError(res, id, -32602, result.error);
+      return toolText(res, id, { order: result.order });
+    }
+    default:
+      return rpcError(res, id, -32601, `unknown tool: ${name}`);
+  }
+}
+
+async function handler(req, res) {
+  if ((req.method || 'GET').toUpperCase() !== 'POST') {
+    return D.sendJson(res, 405, {
+      jsonrpc: '2.0', id: null,
+      error: { code: -32600, message: 'POST JSON-RPC requests to this endpoint' },
+    });
+  }
+  const body = await D.readBody(req);
+  if (!body || typeof body !== 'object') {
+    return rpcError(res, null, -32700, 'parse error: invalid JSON');
+  }
+  const id = body.id === undefined ? null : body.id;
+  const params = (body.params && typeof body.params === 'object') ? body.params : {};
+  try {
+    switch (body.method) {
+      case 'ping':
+        return rpcResult(res, id, {});
+      case 'tools/list':
+        return rpcResult(res, id, { tools: TOOLS });
+      case 'tools/call': {
+        const name = typeof params.name === 'string' ? params.name : '';
+        const args = (params.arguments && typeof params.arguments === 'object') ? params.arguments : {};
+        if (!name) return rpcError(res, id, -32602, 'params.name required');
+        return await callTool(req, res, id, name, args);
+      }
+      default:
+        return rpcError(res, id, -32601, `method not found: ${body.method}`);
+    }
+  } catch (err) {
+    console.error('mcp error', err);
+    return rpcError(res, id, -32603, 'internal error');
+  }
+}
+
+module.exports = handler;
+module.exports.TOOLS = TOOLS;

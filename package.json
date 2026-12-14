@@ -1,0 +1,1 @@
+{"dependencies":{"pg":"^8.13.0"},"description":"Linn Eats — food delivery web app (static frontend + Vercel-style serverless API, Neon Postgres)","name":"linn-eats","private":true,"version":"1.0.0"}
