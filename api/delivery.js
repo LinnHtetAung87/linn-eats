@@ -11,7 +11,9 @@
  *   GET  ?action=reviews&restaurant_id=N         -> reviews for a restaurant
  *   POST ?action=review                          -> add review {restaurant_id,author,rating,comment}
  *   GET  ?action=messages&order_id=N             -> chat thread (or restaurant_id=N)
- *   POST ?action=message                         -> send chat msg, returns canned reply too
+ *   POST ?action=message                         -> send chat msg; customer is public
+ *      (and gets a canned reply), while sender=rider|restaurant requires the
+ *      x-admin-password header or an owner token for that restaurant
  *   GET  ?action=notifications[&order_id=N]      -> latest notifications
  *   POST ?action=notification_read {id}          -> mark read
  * Accounts (Authorization: Bearer <token>):
@@ -452,10 +454,40 @@ async function handler(req, res) {
       }
       case 'message': {
         const oid = D.posInt(body.order_id);
-        const rid = D.posInt(body.restaurant_id);
+        let rid = D.posInt(body.restaurant_id);
         const text = D.str(body.body, 1000);
         const sender = ['customer', 'restaurant', 'rider'].includes(body.sender) ? body.sender : 'customer';
         if (!text || (!oid && !rid)) return D.sendJson(res, 400, { error: 'body and order_id or restaurant_id required' });
+        if (sender !== 'customer') {
+          /* Staff replies are privileged. Resolve the restaurant from the
+             order itself (never trust a mismatched restaurant_id), then
+             require the shared admin/rider password or a session token for
+             the owner of that exact restaurant. */
+          if (oid) {
+            const ord = await db.query('SELECT restaurant_id FROM orders WHERE id = $1', [oid]);
+            if (!ord.rows.length) return D.sendJson(res, 404, { error: 'order not found' });
+            if (rid && rid !== ord.rows[0].restaurant_id) {
+              return D.sendJson(res, 400, { error: 'restaurant_id does not match order' });
+            }
+            rid = ord.rows[0].restaurant_id;
+          }
+          if (!rid) return D.sendJson(res, 400, { error: 'restaurant_id required' });
+          const isAdmin = D.checkPassword(req);
+          let isOwner = false;
+          let hasToken = false;
+          if (!isAdmin && D.bearerToken(req)) {
+            hasToken = true;
+            const user = await D.userFromRequest(db, req);
+            isOwner = !!(user && user.role === 'owner' && user.restaurant_id === rid);
+          }
+          if (!isAdmin && !isOwner) {
+            return D.sendJson(res, hasToken ? 403 : 401, {
+              error: hasToken
+                ? 'forbidden: owner token is not for this restaurant'
+                : 'unauthorized: admin password or restaurant owner login required',
+            });
+          }
+        }
         const ins = await db.query(
           'INSERT INTO messages (order_id, restaurant_id, sender, body) VALUES ($1,$2,$3,$4) RETURNING *',
           [oid, rid, sender, text]);

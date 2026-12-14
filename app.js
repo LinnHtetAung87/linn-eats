@@ -37,7 +37,8 @@ const I18N = {
     itemNamePh: 'Item name', price: 'Price £', vegetarian: 'Vegetarian', available: 'Available',
     saveItem: 'Save item', allMenuItems: 'All menu items', riderNamePh: 'Your rider name',
     loadOrders: 'Load orders', noRiderOrders: 'No ready / on-the-way orders right now.',
-    chatPh: 'Type a message…', send: 'Send', home: 'Home', cart: 'Cart',
+    chatPh: 'Type a message…', send: 'Send', chat: 'Chat', customer: 'Customer', you: 'You',
+    home: 'Home', cart: 'Cart',
     footerNote: 'Made with ❤️',
     account: 'Account', login: 'Log in', register: 'Register', logout: 'Log out',
     password: 'Password', saveProfile: 'Save profile', myOrders: 'My orders',
@@ -81,7 +82,8 @@ const I18N = {
     itemNamePh: 'ပစ္စည်းအမည်', price: 'စျေးနှုန်း £', vegetarian: 'သက်သတ်လွတ်', available: 'ရနိုင်သည်',
     saveItem: 'ပစ္စည်း သိမ်းရန်', allMenuItems: 'မီနူးပစ္စည်းအားလုံး', riderNamePh: 'ပို့သူ အမည်',
     loadOrders: 'မှာယူမှုများ ဖွင့်ရန်', noRiderOrders: 'အဆင်သင့်/လမ်းပေါ်က မှာယူမှု မရှိပါ။',
-    chatPh: 'စာရိုက်ပါ…', send: 'ပို့ရန်', home: 'ပင်မ', cart: 'ခြင်းတောင်း',
+    chatPh: 'စာရိုက်ပါ…', send: 'ပို့ရန်', chat: 'စကားပြောရန်', customer: 'ဝယ်သူ', you: 'သင်',
+    home: 'ပင်မ', cart: 'ခြင်းတောင်း',
     footerNote: '❤️ နဲ့ လုပ်ထားပါတယ်',
     account: 'အကောင့်', login: 'ဝင်ရန်', register: 'စာရင်းသွင်းရန်', logout: 'ထွက်ရန်',
     password: 'စကားဝှက်', saveProfile: 'ကိုယ်ရေးအချက်အလက် သိမ်းရန်', myOrders: 'ကျွန်ုပ်၏ မှာယူမှုများ',
@@ -216,7 +218,8 @@ const state = {
   reviewsLocal: store.get('reviews', {}),    // {restaurantId: [review]}
   messagesLocal: store.get('messages', {}),  // {threadKey: [msg]}
   trackingId: store.get('trackingId', null),
-  chat: null,                                // {orderId, restaurantId, title}
+  chat: null, // {orderId, restaurantId, title, asSender, admin}
+  chatPollTimer: null,
   adminUnlocked: false,
   mapProgress: 0,
   user: store.get('user', null),
@@ -843,65 +846,136 @@ function chatThreadKey() {
   if (!state.chat) return '';
   return state.chat.orderId ? 'order:' + state.chat.orderId : 'rest:' + state.chat.restaurantId;
 }
+function chatIsLocalOrder() {
+  return !!(state.chat && state.chat.orderId && String(state.chat.orderId).startsWith('L'));
+}
+function stopChatPolling() {
+  if (state.chatPollTimer) clearInterval(state.chatPollTimer);
+  state.chatPollTimer = null;
+}
+function closeChat() {
+  stopChatPolling();
+  $('chatPanel').classList.add('hidden');
+}
 async function openChat(context) {
-  state.chat = context;
+  stopChatPolling();
+  state.chat = { asSender: 'customer', admin: false, ...context };
   $('chatTitle').textContent = '💬 ' + context.title;
   $('chatPanel').classList.remove('hidden');
-  await renderChat();
+  await renderChat(true);
+  /* Keep an open thread fresh for customer, rider and owner alike. */
+  state.chatPollTimer = setInterval(() => {
+    if (!$('chatPanel').classList.contains('hidden')) renderChat(false);
+  }, 5000);
   $('chatInput').focus();
 }
-async function renderChat() {
+function orderChatButton(order, asSender, admin) {
+  const btn = el('button', 'pill-btn', '💬 ' + t('chat'));
+  btn.type = 'button';
+  btn.addEventListener('click', () => {
+    if (admin) {
+      /* Rider view may have a freshly typed password that has not been
+         used to reload orders yet; admin view stores it on unlock. */
+      const typed = $('riderPass') ? $('riderPass').value.trim() : '';
+      if (typed) {
+        try { sessionStorage.setItem('le_admin_pw', typed); } catch (_) {}
+      }
+    }
+    openChat({
+      orderId: order.id,
+      restaurantId: order.restaurant_id,
+      title: t('customer') + ' · #' + order.id,
+      asSender,
+      admin: !!admin,
+    });
+  });
+  return btn;
+}
+async function renderChat(scrollToBottom) {
   const wrap = $('chatMessages');
+  const wasNearBottom = wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 90;
   let messages = null;
-  if (state.configured && state.chat) {
+  if (state.configured && state.chat && !chatIsLocalOrder()) {
     try {
-      const qs = state.chat.orderId && !String(state.chat.orderId).startsWith('L')
-        ? '&order_id=' + state.chat.orderId
-        : '&restaurant_id=' + state.chat.restaurantId;
+      const qs = state.chat.orderId
+        ? '&order_id=' + encodeURIComponent(state.chat.orderId)
+        : '&restaurant_id=' + encodeURIComponent(state.chat.restaurantId);
       const { status, data } = await api('messages', { qs });
       if (status === 200) messages = data.messages;
     } catch (_) {}
   }
   if (!messages) messages = state.messagesLocal[chatThreadKey()] || [];
+  const viewerSender = (state.chat && state.chat.asSender) || 'customer';
   wrap.replaceChildren();
   if (!messages.length) {
-    wrap.appendChild(el('p', 'empty', state.lang === 'my' ? 'မင်္ဂလာပါ! ဘာကူညီရမလဲ?' : 'Hello! How can we help? 👋'));
+    const emptyText = viewerSender === 'customer'
+      ? (state.lang === 'my' ? 'မင်္ဂလာပါ! ဘာကူညီရမလဲ?' : 'Hello! How can we help? 👋')
+      : (state.lang === 'my' ? 'စာမရှိသေးပါ — reply ပို့လို့ရပါတယ်။' : 'No messages yet — send a reply below.');
+    wrap.appendChild(el('p', 'empty', emptyText));
   }
   for (const m of messages) {
-    const bubble = el('div', 'msg ' + (m.sender === 'customer' ? 'me' : 'them'));
-    bubble.append(el('span', 'who', m.sender === 'customer' ? 'You' : (m.sender === 'rider' ? '🛵 Rider' : '🍽️ Restaurant')),
-      document.createTextNode(m.body));
+    const mine = m.sender === viewerSender;
+    const bubble = el('div', 'msg ' + (mine ? 'me' : 'them'));
+    const who = mine
+      ? t('you')
+      : (m.sender === 'customer'
+        ? '🧾 ' + t('customer')
+        : (m.sender === 'rider' ? '🛵 Rider' : '🍽️ Restaurant'));
+    bubble.append(el('span', 'who', who), document.createTextNode(m.body));
     wrap.appendChild(bubble);
   }
-  wrap.scrollTop = wrap.scrollHeight;
+  if (scrollToBottom || wasNearBottom) wrap.scrollTop = wrap.scrollHeight;
 }
 async function sendChat() {
   const input = $('chatInput');
   const text = input.value.trim();
   if (!text || !state.chat) return;
+  const sender = state.chat.asSender || 'customer';
+  const isStaff = sender !== 'customer';
   input.value = '';
-  const key = chatThreadKey();
-  const local = state.messagesLocal[key] || (state.messagesLocal[key] = []);
-  let handledByApi = false;
-  if (state.configured) {
-    try {
-      const body = { body: text, sender: 'customer' };
-      if (state.chat.orderId && !String(state.chat.orderId).startsWith('L')) body.order_id = Number(state.chat.orderId);
-      if (state.chat.restaurantId) body.restaurant_id = state.chat.restaurantId;
-      const { status } = await api('message', { method: 'POST', body });
-      handledByApi = status === 201;
-    } catch (_) {}
+  $('chatSendBtn').disabled = true;
+  try {
+    const key = chatThreadKey();
+    const local = state.messagesLocal[key] || (state.messagesLocal[key] = []);
+    let handledByApi = false;
+    if (state.configured && !chatIsLocalOrder()) {
+      try {
+        const body = { body: text, sender };
+        if (state.chat.orderId) body.order_id = Number(state.chat.orderId);
+        if (state.chat.restaurantId) body.restaurant_id = state.chat.restaurantId;
+        const { status, data } = await api('message', {
+          method: 'POST', body, admin: !!state.chat.admin,
+        });
+        handledByApi = status === 201;
+        if (!handledByApi && isStaff) {
+          /* Never pretend a staff reply was sent when auth/server failed. */
+          input.value = text;
+          toast('⛔ ' + ((data && data.error) || 'Reply failed'));
+          return;
+        }
+      } catch (_) {
+        if (isStaff) {
+          input.value = text;
+          toast('⛔ Network error');
+          return;
+        }
+      }
+    }
+    if (!handledByApi) {
+      local.push({ sender, body: text, created_at: new Date().toISOString() });
+      if (sender === 'customer') {
+        const reply = CANNED_REPLIES[Math.floor(Math.random() * CANNED_REPLIES.length)];
+        local.push({
+          sender: state.chat.orderId ? 'rider' : 'restaurant', body: reply,
+          created_at: new Date().toISOString(),
+        });
+      }
+      store.set('messages', state.messagesLocal);
+    }
+    await renderChat(true);
+  } finally {
+    $('chatSendBtn').disabled = false;
   }
-  if (!handledByApi) {
-    local.push({ sender: 'customer', body: text, created_at: new Date().toISOString() });
-    const reply = CANNED_REPLIES[Math.floor(Math.random() * CANNED_REPLIES.length)];
-    local.push({
-      sender: state.chat.orderId ? 'rider' : 'restaurant', body: reply,
-      created_at: new Date().toISOString(),
-    });
-    store.set('messages', state.messagesLocal);
-  }
-  await renderChat();
 }
 
 /* ---------- accounts ---------- */
@@ -1200,6 +1274,7 @@ function renderOwnerOrders(orders) {
       if (code !== 200) { toast('⛔ ' + (data.error || 'Update failed')); select.value = order.status; }
       else { toast('✅ #' + order.id + ' → ' + status); loadOwnerDashboard(); }
     }));
+    ctl.appendChild(orderChatButton(order, 'restaurant', false));
     row.appendChild(ctl);
     wrap.appendChild(row);
   }
@@ -1398,6 +1473,7 @@ function renderAdminOrders(orders) {
       if (!result.ok) { toast('⛔ ' + result.error); select.value = order.status; }
       else { toast('✅ #' + order.id + ' → ' + status); refreshAdmin(); }
     }));
+    ctl.appendChild(orderChatButton(order, 'rider', true));
     row.appendChild(ctl);
     wrap.appendChild(row);
   }
@@ -1598,6 +1674,7 @@ async function loadRiderOrders() {
       actions.append(accept, mkBtn('🛵 Picked up', 'on_the_way'));
     }
     if (order.status === 'on_the_way') actions.appendChild(mkBtn('😋 Delivered', 'delivered'));
+    actions.appendChild(orderChatButton(order, 'rider', true));
     row.appendChild(actions);
     wrap.appendChild(row);
   }
@@ -1707,7 +1784,8 @@ function init() {
   $('menuForm').addEventListener('submit', saveMenuItem);
   $('amResetBtn').addEventListener('click', () => { $('menuForm').reset(); $('amId').value = ''; $('amAvailable').checked = true; });
   $('riderRefreshBtn').addEventListener('click', loadRiderOrders);
-  $('chatCloseBtn').addEventListener('click', () => $('chatPanel').classList.add('hidden'));
+  $('chatCloseBtn').addEventListener('click', closeChat);
+  $('chatRefreshBtn').addEventListener('click', () => renderChat(true));
   $('chatSendBtn').addEventListener('click', sendChat);
   $('chatInput').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') sendChat(); });
   $('accountBtn').addEventListener('click', () => showView('account'));
@@ -1771,6 +1849,19 @@ function init() {
     }
   });
   $('ownerRefreshBtn').addEventListener('click', loadOwnerDashboard);
+  $('ownerChatBtn').addEventListener('click', () => {
+    const restaurant = state.ownerRestaurant;
+    const restaurantId = restaurant ? restaurant.id
+      : (state.user && state.user.restaurant_id);
+    if (!restaurantId) { toast('⛔ Restaurant not loaded yet'); return; }
+    openChat({
+      orderId: null,
+      restaurantId,
+      title: (restaurant ? restaurant.name : t('chatRestaurant')),
+      asSender: 'restaurant',
+      admin: false,
+    });
+  });
   $('ownerOpenToggle').addEventListener('change', async () => {
     const { status, data } = await api('owner_restaurant', {
       method: 'POST', body: { is_open: $('ownerOpenToggle').checked },

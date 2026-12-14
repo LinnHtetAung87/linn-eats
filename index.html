@@ -385,7 +385,10 @@
     <div id="ownerPanel" class="hidden">
       <div class="card stack">
         <div class="row-between"><strong id="ownerRestName"></strong>
-          <button id="ownerRefreshBtn" class="pill-btn" type="button">↻ <span data-i18n="refresh">Refresh</span></button></div>
+          <span class="row-gap">
+            <button id="ownerChatBtn" class="pill-btn" type="button">💬 <span data-i18n="chat">Chat</span></button>
+            <button id="ownerRefreshBtn" class="pill-btn" type="button">↻ <span data-i18n="refresh">Refresh</span></button>
+          </span></div>
         <label class="check"><input id="ownerOpenToggle" type="checkbox"> <span data-i18n="isOpen">Open for orders</span></label>
         <p id="ownerPanelMsg" class="muted"></p>
       </div>
@@ -426,7 +429,10 @@
 <div id="chatPanel" class="chat-panel hidden" role="dialog" aria-label="Chat">
   <div class="chat-head">
     <strong id="chatTitle">Chat</strong>
-    <button id="chatCloseBtn" class="icon-btn" type="button" aria-label="Close chat">✕</button>
+    <span class="row-gap">
+      <button id="chatRefreshBtn" class="icon-btn" type="button" aria-label="Refresh chat" title="Refresh chat">↻</button>
+      <button id="chatCloseBtn" class="icon-btn" type="button" aria-label="Close chat">✕</button>
+    </span>
   </div>
   <div id="chatMessages" class="chat-messages"></div>
   <div class="chat-input-row">
