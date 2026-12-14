@@ -19,8 +19,8 @@ const I18N = {
     clearCart: 'Clear cart', promo: 'Promo code', apply: 'Apply', distance: 'Delivery distance',
     subtotal: 'Subtotal', discount: 'Discount', deliveryFee: 'Delivery fee', total: 'Total',
     pointsEarn: "Loyalty points you'll earn", checkout: 'Checkout', fullName: 'Full name',
-    phone: 'Phone number', address: 'Delivery address', payment: 'Payment (demo)',
-    payCard: 'Card', payCash: 'Cash on delivery', schedule: 'Schedule for later',
+    phone: 'Phone number', address: 'Delivery address', payment: 'Payment',
+    payCard: 'Demo card', payCash: 'Cash on delivery', payStripe: 'Stripe test checkout', schedule: 'Schedule for later',
     placeOrder: 'Place order', tracking: 'Order tracking', stPlaced: 'Placed',
     stPreparing: 'Preparing', stOnWay: 'On the way', stDelivered: 'Delivered',
     chatRider: 'Chat with rider', simulate: 'Simulate next step ▶',
@@ -60,6 +60,19 @@ const I18N = {
     apiLogSearchPh: 'Search action, status or JSON…', all: 'All', errors: 'Errors', ok: 'OK',
     copy: 'Copy', copied: 'Copied', exportJson: 'Export JSON', clearLog: 'Clear log',
     noApiLogs: 'No API calls match.', request: 'Request', response: 'Response', entries: 'entries',
+    emailForConfirmation: 'Email for order confirmation (optional)',
+    stripeNoteOn: 'Stripe test mode is on — you will be redirected to Stripe Checkout. Test card 4242 4242 4242 4242, no real money.',
+    stripeNoteOff: 'Stripe is not configured yet — choosing it falls back to demo payment, no real money.',
+    stripeRedirect: 'Redirecting to Stripe Checkout…',
+    stripeSuccess: 'Stripe test payment confirmed 🎉',
+    stripeCancelled: 'Stripe checkout cancelled — order cancelled, no payment taken.',
+    stripeVerifyFailed: 'Could not verify Stripe payment yet — check order status in a moment.',
+    paymentStatus: 'Payment', emailStatus: 'Email',
+    payPending: 'awaiting payment', payPaid: 'paid (Stripe test)',
+    payDemoPaid: 'demo paid', payCashStatus: 'cash on delivery',
+    payCancelled: 'payment cancelled', payFailed: 'payment failed',
+    emailSent: 'confirmation sent', emailQueued: 'confirmation queued',
+    emailNone: 'no email', queuesNoteOn: 'Resend is configured — confirmation emails are sent for real (rows marked sent). SMS is still queue-only.',
   },
   my: {
     heroTitle: 'ဗိုက်ဆာနေလား? အစားအစာ အိမ်အရောက် မြန်မြန်ပို့ပေးမယ်။',
@@ -74,8 +87,8 @@ const I18N = {
     clearCart: 'ခြင်းရှင်းရန်', promo: 'ပရိုမိုကုဒ်', apply: 'သုံးရန်', distance: 'ပို့ဆောင်မည့် အကွာအဝေး',
     subtotal: 'စုစုပေါင်း (ပို့ခမပါ)', discount: 'လျှော့စျေး', deliveryFee: 'ပို့ခ', total: 'စုစုပေါင်း',
     pointsEarn: 'ရမည့် အမှတ်များ', checkout: 'ငွေရှင်းရန်', fullName: 'အမည်အပြည့်အစုံ',
-    phone: 'ဖုန်းနံပါတ်', address: 'ပို့ဆောင်မည့် လိပ်စာ', payment: 'ငွေပေးချေမှု (ဒီမို)',
-    payCard: 'ကတ်', payCash: 'အိမ်ရောက်မှ ငွေသား', schedule: 'နောက်မှ ပို့ရန် စီစဉ်မည်',
+    phone: 'ဖုန်းနံပါတ်', address: 'ပို့ဆောင်မည့် လိပ်စာ', payment: 'ငွေပေးချေမှု',
+    payCard: 'ဒီမို ကတ်', payCash: 'အိမ်ရောက်မှ ငွေသား', payStripe: 'Stripe test checkout', schedule: 'နောက်မှ ပို့ရန် စီစဉ်မည်',
     placeOrder: 'မှာယူရန်', tracking: 'မှာယူမှု ခြေရာခံရန်', stPlaced: 'မှာပြီး',
     stPreparing: 'ပြင်ဆင်နေသည်', stOnWay: 'လမ်းပေါ်မှာ', stDelivered: 'ရောက်ပြီး',
     chatRider: 'ပို့သူနှင့် စကားပြောရန်', simulate: 'နောက်တစ်ဆင့် စမ်းရန် ▶',
@@ -115,6 +128,19 @@ const I18N = {
     apiLogSearchPh: 'Action၊ status သို့မဟုတ် JSON ရှာပါ…', all: 'အားလုံး', errors: 'အမှားများ', ok: 'OK',
     copy: 'ကူးရန်', copied: 'ကူးပြီးပါပြီ', exportJson: 'JSON ထုတ်ရန်', clearLog: 'မှတ်တမ်း ရှင်းရန်',
     noApiLogs: 'ကိုက်ညီတဲ့ API call မရှိပါ။', request: 'Request', response: 'Response', entries: 'ခု',
+    emailForConfirmation: 'မှာယူမှု အတည်ပြု email (မထည့်လည်းရသည်)',
+    stripeNoteOn: 'Stripe test mode ဖွင့်ထားပါတယ် — Stripe Checkout သို့ သွားပါမယ်။ Test card 4242 4242 4242 4242၊ တကယ့်ငွေ မဟုတ်ပါ။',
+    stripeNoteOff: 'Stripe မချိတ်ရသေးပါ — ရွေးရင် ဒီမို ငွေပေးချေမှုသို့ ပြန်သွားပါမယ်၊ တကယ့်ငွေ မဟုတ်ပါ။',
+    stripeRedirect: 'Stripe Checkout သို့ သွားနေပါတယ်…',
+    stripeSuccess: 'Stripe test ငွေပေးချေမှု အတည်ပြုပြီးပါပြီ 🎉',
+    stripeCancelled: 'Stripe checkout ပယ်ဖျက်ပြီးပါပြီ — မှာယူမှု ပယ်ဖျက်၊ ငွေ မယူထားပါ။',
+    stripeVerifyFailed: 'Stripe ငွေပေးချေမှုကို အတည်မပြုနိုင်သေးပါ — ခဏနေမှ မှာယူမှု အခြေအနေ ပြန်စစ်ပါ။',
+    paymentStatus: 'ငွေပေးချေမှု', emailStatus: 'Email',
+    payPending: 'ငွေပေးရန် စောင့်နေသည်', payPaid: 'ပေးပြီး (Stripe test)',
+    payDemoPaid: 'ဒီမို ပေးပြီး', payCashStatus: 'အိမ်ရောက်မှ ငွေသား',
+    payCancelled: 'ငွေပေးချေမှု ပယ်ဖျက်', payFailed: 'ငွေပေးချေမှု မအောင်မြင်',
+    emailSent: 'အတည်ပြု email ပို့ပြီး', emailQueued: 'အတည်ပြု email queue ထဲမှာ',
+    emailNone: 'email မရှိ', queuesNoteOn: 'Resend ချိတ်ထားပါတယ် — အတည်ပြု email တွေ တကယ် ပို့ပါတယ် (sent လို့ ပြထားတဲ့ row များ)။ SMS ကတော့ queue ပဲ ရှိသေးပါတယ်။',
   },
 };
 
@@ -151,6 +177,7 @@ const CANNED_REPLIES = [
 ];
 const STATUS_FLOW = ['placed', 'preparing', 'ready', 'on_the_way', 'delivered'];
 const STATUS_LABELS = {
+  pending_payment: '💳 Awaiting payment',
   placed: '🧾 Placed', preparing: '🍳 Preparing', ready: '🛍️ Ready',
   on_the_way: '🛵 On the way', delivered: '😋 Delivered', cancelled: '✕ Cancelled',
 };
@@ -252,11 +279,30 @@ const state = {
   serverApiLog: [],
   serverApiLogLoaded: false,
   serverApiLogMsg: '',
+  integrations: { stripeConfigured: false, stripeTestMode: false, emailConfigured: false },
 };
 const t = (key) => (I18N[state.lang] && I18N[state.lang][key]) || I18N.en[key] || key;
 const money = (n) => '£' + (Number(n) || 0).toFixed(2);
 const restaurantById = (id) => state.restaurants.find((r) => String(r.id) === String(id));
 const trackingOrder = () => state.orders.find((o) => String(o.id) === String(state.trackingId));
+function paymentLabel(order) {
+  const byStatus = {
+    pending: t('payPending'), paid: t('payPaid'), demo_paid: t('payDemoPaid'),
+    cash_on_delivery: t('payCashStatus'), cancelled: t('payCancelled'), failed: t('payFailed'),
+  };
+  const pay = byStatus[order.payment_status]
+    || (order.payment_method === 'cash' ? t('payCashStatus') : t('payDemoPaid'));
+  const email = order.email_status === 'sent' ? t('emailSent')
+    : order.email_status === 'queued' ? t('emailQueued')
+    : order.email_status === 'no_email' ? t('emailNone') : null;
+  return '💳 ' + t('paymentStatus') + ': ' + pay
+    + (order.payment_provider ? ' (' + order.payment_provider + ')' : '')
+    + (email ? ' · 📧 ' + t('emailStatus') + ': ' + email : '');
+}
+function renderStripeNote() {
+  const note = $('stripeNote');
+  if (note) note.textContent = state.integrations.stripeConfigured ? t('stripeNoteOn') : t('stripeNoteOff');
+}
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -279,7 +325,7 @@ function adminPassword() {
 const API_LOG_LIMIT = 200;
 const API_LOG_TEXT_LIMIT = 4096;
 function redactForLog(value, key) {
-  if (key && /pass(word)?|token|secret|authorization|api[_-]?key|card|cvv|cvc/i.test(key)) return '[redacted]';
+  if (key && /pass(word)?|token|secret|authorization|api[_-]?key|card|cvv|cvc|stripe|resend|session_id|checkout_?url/i.test(key)) return '[redacted]';
   if (Array.isArray(value)) return value.map((v) => redactForLog(v, ''));
   if (value && typeof value === 'object') {
     const out = {};
@@ -651,7 +697,13 @@ async function placeOrder(ev) {
     msg.textContent = state.lang === 'my' ? 'နာမည်၊ ဖုန်းနဲ့ လိပ်စာ ဖြည့်ပါ။' : 'Please fill in name, phone and address.';
     return;
   }
-  const payment = $('payCash').checked ? 'cash' : 'card';
+  const payment = $('payStripe').checked ? 'stripe' : $('payCash').checked ? 'cash' : 'card';
+  const customerEmail = $('coEmail').value.trim()
+    || (state.user && state.user.email) || '';
+  if (customerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) {
+    msg.textContent = state.lang === 'my' ? 'Email မှန်အောင် ဖြည့်ပါ၊ သို့မဟုတ် ဗလာထားပါ။' : 'Enter a valid email, or leave it blank.';
+    return;
+  }
   if (payment === 'card') {
     const digits = $('cardNumber').value.replace(/\D/g, '');
     if (digits.length < 12) {
@@ -668,6 +720,7 @@ async function placeOrder(ev) {
     restaurant_id: restaurant.id,
     items: totals.lines.map((l) => ({ menu_item_id: l.menu_item_id, qty: l.qty })),
     customer_name: name, phone, address, payment_method: payment,
+    customer_email: customerEmail || null, origin: window.location.origin,
     scheduled_for: scheduledFor, promo_code: state.promo || null,
     distance_km: Number($('distanceSelect').value),
     customer_lat: state.customerLoc.lat, customer_lng: state.customerLoc.lng,
@@ -678,9 +731,31 @@ async function placeOrder(ev) {
   if (state.configured) {
     try {
       const { status, data } = await api('order', { method: 'POST', body: payload });
+      if (status === 201 && data.order && data.stripe && data.stripe.checkoutUrl) {
+        /* Stripe configured: order is pending_payment on the server.
+           Remember it locally, keep the cart (in case of cancel), redirect. */
+        order = data.order;
+        order.restaurant_name = order.restaurant_name || restaurant.name;
+        state.orders = [order, ...state.orders.filter((o) => String(o.id) !== String(order.id))].slice(0, 50);
+        state.trackingId = order.id;
+        store.set('orders', state.orders);
+        store.set('trackingId', state.trackingId);
+        msg.textContent = '🔒 ' + t('stripeRedirect');
+        const url = String(data.stripe.checkoutUrl);
+        if (/^https:\/\/checkout\.stripe\.com\//.test(url)) {
+          window.location.href = url;
+          return;
+        }
+        msg.textContent = '⚠️ ' + t('stripeVerifyFailed');
+        $('placeOrderBtn').disabled = false;
+        return;
+      }
       if (status === 201 && data.order) {
         order = data.order;
         if (typeof data.loyalty_balance === 'number') serverLoyaltyBalance = data.loyalty_balance;
+        if (payment === 'stripe' && data.stripe && data.stripe.configured === false) {
+          toast('🧪 ' + t('stripeNoteOff'));
+        }
       }
       else if (data.configured === false) state.configured = false;
       else { msg.textContent = '⚠️ ' + (data.error || 'Order failed'); $('placeOrderBtn').disabled = false; return; }
@@ -690,7 +765,12 @@ async function placeOrder(ev) {
     /* Demo/local order — same shape as the API order. */
     order = {
       id: 'L' + Date.now(), restaurant_id: restaurant.id, restaurant_name: restaurant.name,
-      customer_name: name, phone, address, payment_method: payment,
+      customer_name: name, phone, address,
+      payment_method: payment === 'stripe' ? 'card' : payment,
+      payment_status: payment === 'cash' ? 'cash_on_delivery' : 'demo_paid',
+      payment_provider: payment === 'cash' ? 'cash' : 'demo',
+      email_status: customerEmail ? 'queued' : 'no_email',
+      customer_email: customerEmail || null,
       scheduled_for: scheduledFor, status: 'placed',
       subtotal: totals.subtotal, discount: totals.discount,
       delivery_fee: totals.delivery_fee, total: totals.total,
@@ -701,6 +781,7 @@ async function placeOrder(ev) {
       created_at: new Date().toISOString(), items: totals.lines, local: true,
     };
   }
+  if (payment === 'stripe' && order.local) toast('🧪 ' + t('stripeNoteOff'));
   order.restaurant_name = order.restaurant_name || restaurant.name;
   state.orders.unshift(order);
   state.orders = state.orders.slice(0, 50);
@@ -729,7 +810,7 @@ async function placeOrder(ev) {
 }
 
 /* ---------- tracking + simulated live map ---------- */
-const STATUS_PROGRESS = { placed: 0.04, preparing: 0.16, ready: 0.30, on_the_way: 0.75, delivered: 1, cancelled: 0 };
+const STATUS_PROGRESS = { pending_payment: 0, placed: 0.04, preparing: 0.16, ready: 0.30, on_the_way: 0.75, delivered: 1, cancelled: 0 };
 let mapAnim = null;
 let pollTimer = null;
 let simTimer = null;
@@ -741,12 +822,12 @@ function renderTracking() {
   if (!order) return;
   $('trackTitle').textContent = '#' + order.id + ' · ' + (order.restaurant_name || '');
   const eta = {
-    placed: '⏳ Confirming…', preparing: '🍳 Cooking now', ready: '🛍️ Waiting for rider',
+    pending_payment: '💳 Awaiting payment', placed: '⏳ Confirming…', preparing: '🍳 Cooking now', ready: '🛍️ Waiting for rider',
     on_the_way: '🛵 Arriving soon', delivered: '😋 Delivered', cancelled: '✕ Cancelled',
   }[order.status] || order.status;
   $('etaVal').textContent = eta + (order.scheduled_for
     ? ' · 🗓️ ' + new Date(order.scheduled_for).toLocaleString() : '');
-  const stepIndex = { placed: 0, preparing: 1, ready: 1, on_the_way: 2, delivered: 3, cancelled: -1 }[order.status];
+  const stepIndex = { pending_payment: -1, placed: 0, preparing: 1, ready: 1, on_the_way: 2, delivered: 3, cancelled: -1 }[order.status];
   document.querySelectorAll('#trackSteps li').forEach((li, i) => {
     li.classList.toggle('done', i < stepIndex || order.status === 'delivered');
     li.classList.toggle('current', i === stepIndex && order.status !== 'delivered');
@@ -759,6 +840,7 @@ function renderTracking() {
     return row;
   }));
   $('trackTotal').textContent = money(order.total);
+  $('trackPayment').textContent = paymentLabel(order);
   $('simulateBtn').classList.toggle('hidden',
     !(order.local && !['delivered', 'cancelled'].includes(order.status)));
   state.mapProgress = STATUS_PROGRESS[order.status] ?? state.mapProgress;
@@ -842,7 +924,8 @@ function renderHistory() {
       el('span', 'status-chip status-' + order.status, STATUS_LABELS[order.status] || order.status));
     const detail = el('p', 'muted',
       new Date(order.created_at).toLocaleString() + ' · ' + money(order.total)
-      + ' · ' + (order.items || []).map((i) => i.name + ' ×' + i.qty).join(', '));
+      + ' · ' + (order.items || []).map((i) => i.name + ' ×' + i.qty).join(', ')
+      + ' · ' + paymentLabel(order));
     const actions = el('div', 'row-gap');
     const track = el('button', 'pill-btn', '📍 ' + t('tracking'));
     track.type = 'button';
@@ -1222,6 +1305,7 @@ function prefillCheckoutFromProfile() {
   if (!$('coName').value) $('coName').value = state.user.name || '';
   if (!$('coPhone').value) $('coPhone').value = state.user.phone || '';
   if (!$('coAddress').value) $('coAddress').value = state.user.address || '';
+  if (!$('coEmail').value) $('coEmail').value = state.user.email || '';
 }
 async function authSubmit(action, payload, msgEl) {
   if (!state.configured) {
@@ -1490,7 +1574,9 @@ function renderOwnerOrders(orders) {
       el('span', 'status-chip status-' + order.status, STATUS_LABELS[order.status] || order.status));
     row.append(head, el('p', 'muted',
       order.customer_name + ' · ' + order.phone + ' · ' + order.address + ' · '
-      + (order.items || []).map((i) => i.name + ' ×' + i.qty).join(', ')));
+      + (order.items || []).map((i) => i.name + ' ×' + i.qty).join(', ')),
+      el('p', 'muted', paymentLabel(order)
+        + (order.customer_email ? ' · ' + order.customer_email : '')));
     const ctl = el('div', 'row-gap');
     ctl.appendChild(el('span', '', 'Status:'));
     ctl.appendChild(statusSelect(order, async (status, select) => {
@@ -1578,13 +1664,16 @@ async function refreshAdmin() {
   renderAdminCatalogue();
 }
 function renderAdminQueues(data) {
+  if (data.integrations) state.integrations = { ...state.integrations, ...data.integrations };
+  const note = $('adminQueuesNote');
+  if (note) note.textContent = data.email_provider_configured ? t('queuesNoteOn') : t('queuesNote');
   const renderRows = (wrap, rows, line) => {
     wrap.replaceChildren();
     if (!rows || !rows.length) { wrap.appendChild(el('p', 'empty', 'Queue is empty')); return; }
     for (const r of rows.slice(0, 20)) {
       const row = el('div', 'queue-row stack');
       row.append(el('strong', '', line(r)),
-        el('span', 'queue-status', '⏳ ' + r.status + ' · ' + new Date(r.created_at).toLocaleString()),
+        el('span', 'queue-status', (r.status === 'sent' ? '✅ ' : '⏳ ') + r.status + ' · ' + new Date(r.created_at).toLocaleString()),
         el('span', 'muted', r.body || ''));
       wrap.appendChild(row);
     }
@@ -1647,7 +1736,7 @@ function renderAnalytics(a) {
 }
 function statusSelect(order, onChange) {
   const select = el('select');
-  for (const s of [...STATUS_FLOW, 'cancelled']) {
+  for (const s of ['pending_payment', ...STATUS_FLOW, 'cancelled']) {
     const opt = el('option', '', STATUS_LABELS[s]);
     opt.value = s;
     select.appendChild(opt);
@@ -1691,7 +1780,9 @@ function renderAdminOrders(orders) {
       el('span', 'status-chip status-' + order.status, STATUS_LABELS[order.status] || order.status));
     row.append(head, el('p', 'muted',
       order.customer_name + ' · ' + order.phone + ' · ' + order.address + ' · '
-      + (order.items || []).map((i) => i.name + ' ×' + i.qty).join(', ')));
+      + (order.items || []).map((i) => i.name + ' ×' + i.qty).join(', ')),
+      el('p', 'muted', paymentLabel(order)
+        + (order.customer_email ? ' · ' + order.customer_email : '')));
     const ctl = el('div', 'row-gap');
     ctl.appendChild(el('span', '', 'Status:'));
     ctl.appendChild(statusSelect(order, async (status, select) => {
@@ -1913,6 +2004,7 @@ async function loadData() {
     if (status === 200 && data.configured && Array.isArray(data.restaurants)) {
       state.configured = true;
       state.restaurants = data.restaurants;
+      if (data.integrations) state.integrations = { ...state.integrations, ...data.integrations };
     }
   } catch (_) { /* offline / file:// — demo mode */ }
   if (!state.configured) {
@@ -1931,7 +2023,60 @@ async function loadData() {
   startTrackingLoops();
   await restoreSession();
   prefillCheckoutFromProfile();
+  renderStripeNote();
   refreshDbNotifications();
+  await handleStripeReturn();
+}
+
+/* Return from Stripe Checkout: ?payment=success|cancel&order=N&session_id=cs_...
+   The server verifies the session (paid + amount + order ref) before the
+   order is confirmed; here we just show the outcome and sync local state. */
+async function handleStripeReturn() {
+  let params;
+  try { params = new URLSearchParams(window.location.search); } catch (_) { return; }
+  const payment = params.get('payment');
+  const orderId = params.get('order');
+  if (!payment || !orderId) return;
+  const sessionId = params.get('session_id') || '';
+  try { window.history.replaceState({}, '', window.location.pathname); } catch (_) {}
+  if (!state.configured) { toast('⚠️ ' + t('stripeVerifyFailed')); return; }
+  try {
+    const { status, data } = await api('stripe_return', {
+      method: 'POST',
+      body: { order_id: Number(orderId), result: payment, session_id: sessionId },
+    });
+    if (status === 200 && data.order) {
+      const order = data.order;
+      state.orders = [order, ...state.orders.filter((o) => String(o.id) !== String(order.id))].slice(0, 50);
+      state.trackingId = order.id;
+      store.set('orders', state.orders);
+      store.set('trackingId', state.trackingId);
+      if (data.paid) {
+        if (typeof data.loyalty_balance === 'number') {
+          state.loyalty = data.loyalty_balance;
+          store.set('loyalty', state.loyalty);
+          renderLoyalty();
+        }
+        state.cart = { restaurantId: null, items: {} };
+        state.promo = '';
+        saveCart();
+        renderCartBadge();
+        notify('🎉 ' + t('stripeSuccess') + ' #' + order.id,
+          (order.restaurant_name || '') + ' · ' + money(order.total));
+        toast('🎉 ' + t('stripeSuccess'));
+      } else if (data.cancelled) {
+        toast('✕ ' + t('stripeCancelled'));
+      } else {
+        toast('⏳ ' + t('stripeVerifyFailed'));
+      }
+      showView('orders');
+      startTrackingLoops();
+      return;
+    }
+    toast('⚠️ ' + ((data && data.error) || t('stripeVerifyFailed')));
+  } catch (_) {
+    toast('⚠️ ' + t('stripeVerifyFailed'));
+  }
 }
 
 function init() {
@@ -1939,7 +2084,7 @@ function init() {
   applyTheme();
   $('langBtn').addEventListener('click', () => {
     state.lang = state.lang === 'my' ? 'en' : 'my';
-    applyLanguage(); populateCuisines(); renderHome(); renderCart(); renderHistory(); renderMore(); renderApiLog();
+    applyLanguage(); populateCuisines(); renderHome(); renderCart(); renderHistory(); renderMore(); renderApiLog(); renderStripeNote(); renderTracking();
     if (state.currentRestaurantId) { renderRestaurantHead(); renderMenu(); }
   });
   $('darkBtn').addEventListener('click', () => { state.dark = !state.dark; applyTheme(); });
@@ -1988,9 +2133,12 @@ function init() {
   });
   $('promoApplyBtn').addEventListener('click', applyPromoFromInput);
   $('distanceSelect').addEventListener('change', renderCart);
-  const toggleCardFields = () => $('cardFields').classList.toggle('hidden', $('payCash').checked);
+  const toggleCardFields = () => $('cardFields').classList.toggle('hidden', !$('payCard').checked);
   $('payCard').addEventListener('change', toggleCardFields);
   $('payCash').addEventListener('change', toggleCardFields);
+  $('payStripe').addEventListener('change', toggleCardFields);
+  toggleCardFields();
+  renderStripeNote();
   $('scheduleToggle').addEventListener('change', () =>
     $('scheduleWrap').classList.toggle('hidden', !$('scheduleToggle').checked));
   $('checkoutForm').addEventListener('submit', placeOrder);

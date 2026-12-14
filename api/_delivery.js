@@ -3,7 +3,11 @@
    Used by api/delivery.js (REST-ish) and api/mcp.js (JSON-RPC tools).
    Env: DATABASE_URL (Neon Postgres), ADMIN_PASSWORD (shared admin/MCP write
    password). Both optional at load time; handlers fail closed / report
-   configured:false when unset so the frontend can run its bundled demo. */
+   configured:false when unset so the frontend can run its bundled demo.
+   Optional integrations (env-ready, keys never returned/logged):
+   STRIPE_SECRET_KEY (Stripe Checkout, test mode with sk_test_ keys),
+   RESEND_API_KEY + EMAIL_FROM (Resend confirmation email). When unset,
+   payment falls back to demo/cash and email stays in email_queue. */
 
 const crypto = require('crypto');
 
@@ -68,9 +72,10 @@ const SEED_PROMOS = [
   { code: 'FREEDEL', kind: 'free_delivery', value: 0, description: 'Free delivery' },
 ];
 
-const ORDER_STATUSES = ['placed', 'preparing', 'ready', 'on_the_way', 'delivered', 'cancelled'];
+const ORDER_STATUSES = ['pending_payment', 'placed', 'preparing', 'ready', 'on_the_way', 'delivered', 'cancelled'];
 /* Allowed forward transitions (admin/rider). */
 const TRANSITIONS = {
+  pending_payment: ['placed', 'cancelled'],
   placed: ['preparing', 'cancelled'],
   preparing: ['ready', 'on_the_way', 'cancelled'],
   ready: ['on_the_way', 'cancelled'],
@@ -227,6 +232,14 @@ ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS area TEXT NOT NULL DEFAULT '';
 ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION;
 ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS lng DOUBLE PRECISION;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS user_id INT REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_status TEXT NOT NULL DEFAULT 'demo_paid';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_provider TEXT NOT NULL DEFAULT 'demo';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS stripe_session_id TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS email_status TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS points_awarded BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_email TEXT;
+ALTER TABLE email_queue ADD COLUMN IF NOT EXISTS provider_id TEXT;
+ALTER TABLE email_queue ADD COLUMN IF NOT EXISTS sent_at TIMESTAMPTZ;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_lat DOUBLE PRECISION;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_lng DOUBLE PRECISION;
 ALTER TABLE notifications ADD COLUMN IF NOT EXISTS user_id INT REFERENCES users(id) ON DELETE CASCADE;
@@ -379,7 +392,7 @@ async function userFromRequest(db, req) {
    password / Bearer token) are never logged at all. */
 const API_LOG_TEXT_LIMIT = 4096;
 function redactForLog(value, key) {
-  if (key && /pass(word)?|token|secret|authorization|api[_-]?key|card|cvv|cvc/i.test(key)) return '[redacted]';
+  if (key && /pass(word)?|token|secret|authorization|api[_-]?key|card|cvv|cvc|stripe|resend|session_id|checkout_?url/i.test(key)) return '[redacted]';
   if (Array.isArray(value)) return value.map((v) => redactForLog(v, ''));
   if (value && typeof value === 'object') {
     const out = {};
@@ -509,6 +522,10 @@ function mapOrder(o, items) {
     restaurant_name: o.restaurant_name || null,
     customer_name: o.customer_name, phone: o.phone, address: o.address,
     payment_method: o.payment_method, scheduled_for: o.scheduled_for,
+    payment_status: o.payment_status || null,
+    payment_provider: o.payment_provider || null,
+    email_status: o.email_status || null,
+    customer_email: o.customer_email || null,
     status: o.status, subtotal: Number(o.subtotal), discount: Number(o.discount),
     delivery_fee: Number(o.delivery_fee), total: Number(o.total),
     promo_code: o.promo_code, distance_km: Number(o.distance_km),
@@ -531,6 +548,213 @@ const CANNED_REPLIES = [
   'Thank you for ordering from us — enjoy your meal! 😊',
 ];
 
+/* ---------------- Stripe (test) + Resend integrations -------------------- */
+/* Env-ready, no SDK: plain fetch, form-encoded Stripe API. Keys are read
+   from env only and never returned, logged, or embedded in error text
+   (stripSecrets scrubs them, plus any sk_/re_ shaped token, from messages). */
+function integrationsStatus(env) {
+  const e = env || process.env;
+  const stripeKey = String(e.STRIPE_SECRET_KEY || '').trim();
+  const resendKey = String(e.RESEND_API_KEY || '').trim();
+  const emailFrom = String(e.EMAIL_FROM || '').trim();
+  return {
+    stripeConfigured: !!stripeKey,
+    stripeTestMode: stripeKey.startsWith('sk_test_'),
+    resendConfigured: !!resendKey,
+    emailFromConfigured: !!emailFrom,
+    emailConfigured: !!(resendKey && emailFrom),
+  };
+}
+function safeOrigin(origin) {
+  try {
+    const u = new URL(String(origin || ''));
+    if (u.protocol === 'https:' || u.hostname === 'localhost' || u.hostname === '127.0.0.1') return u.origin;
+  } catch (_) { /* fall through */ }
+  return 'https://linn-eats.vercel.app';
+}
+function stripSecrets(text, env) {
+  let out = String(text == null ? '' : text);
+  for (const k of ['STRIPE_SECRET_KEY', 'RESEND_API_KEY']) {
+    const v = String(((env || process.env)[k]) || '').trim();
+    if (v) out = out.split(v).join('[redacted]');
+  }
+  return out.replace(/sk_(test|live)_[A-Za-z0-9]+/g, '[redacted]')
+    .replace(/re_[A-Za-z0-9_]+/g, '[redacted]');
+}
+function escHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+/* Create a Stripe Checkout Session for an order (GBP, one line item for the
+   order total). Unconfigured -> {configured:false, demoPayment:true} so the
+   caller can fall back to demo payment. Success/cancel return to
+   /?payment=success|cancel&order=<id>[&session_id={CHECKOUT_SESSION_ID}]. */
+async function createStripeCheckout(opts) {
+  const o = opts || {};
+  const env = o.env || process.env;
+  const key = String(env.STRIPE_SECRET_KEY || '').trim();
+  if (!key) {
+    return {
+      configured: false, demoPayment: true,
+      note: 'Stripe not configured (STRIPE_SECRET_KEY unset) — demo payment used. Free test mode: dashboard.stripe.com/test/apikeys',
+    };
+  }
+  const order = o.order || {};
+  const total = Number(order.total);
+  if (!(total > 0)) return { configured: true, skipped: true, note: 'Nothing to pay (total £0).' };
+  const origin = safeOrigin(o.origin);
+  const params = new URLSearchParams();
+  params.set('mode', 'payment');
+  params.set('success_url', origin + '/?payment=success&order=' + encodeURIComponent(order.id)
+    + '&session_id={CHECKOUT_SESSION_ID}');
+  params.set('cancel_url', origin + '/?payment=cancel&order=' + encodeURIComponent(order.id));
+  if (o.customerEmail) params.set('customer_email', o.customerEmail);
+  params.set('client_reference_id', String(order.id));
+  params.set('metadata[order_id]', String(order.id));
+  params.set('payment_intent_data[metadata][order_id]', String(order.id));
+  params.set('line_items[0][quantity]', '1');
+  params.set('line_items[0][price_data][currency]', 'gbp');
+  params.set('line_items[0][price_data][unit_amount]', String(Math.round(total * 100)));
+  params.set('line_items[0][price_data][product_data][name]',
+    ('Linn Eats — ' + (o.restaurantName || 'food order')).slice(0, 120));
+  params.set('line_items[0][price_data][product_data][description]',
+    ('Order #' + order.id + (key.startsWith('sk_test_') ? ' · Stripe TEST mode (no real money)' : '')).slice(0, 250));
+  const fetchImpl = o.fetchImpl || fetch;
+  const r = await fetchImpl('https://api.stripe.com/v1/checkout/sessions', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: params.toString(), signal: AbortSignal.timeout(15000),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.url) {
+    const err = new Error('Stripe checkout failed: '
+      + stripSecrets((j.error && j.error.message) || ('HTTP ' + r.status), env));
+    err.status = 502;
+    throw err;
+  }
+  return { configured: true, testMode: key.startsWith('sk_test_'), sessionId: j.id, checkoutUrl: j.url };
+}
+
+/* Server-side verify of a returned Checkout Session. Caller must still check
+   paid + amountTotal + currency + orderId against the stored order before
+   confirming it — the browser return alone proves nothing. */
+async function verifyStripeSession(sessionId, opts) {
+  const o = opts || {};
+  const env = o.env || process.env;
+  const key = String(env.STRIPE_SECRET_KEY || '').trim();
+  if (!key) return { configured: false, paid: false, note: 'Stripe not configured (STRIPE_SECRET_KEY unset).' };
+  if (!/^cs_[A-Za-z0-9_]+$/.test(String(sessionId || ''))) {
+    const err = new Error('Invalid Stripe session id');
+    err.status = 400;
+    throw err;
+  }
+  const fetchImpl = o.fetchImpl || fetch;
+  const r = await fetchImpl('https://api.stripe.com/v1/checkout/sessions/' + encodeURIComponent(sessionId), {
+    headers: { Authorization: 'Bearer ' + key }, signal: AbortSignal.timeout(15000),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const err = new Error('Stripe session check failed: '
+      + stripSecrets((j.error && j.error.message) || ('HTTP ' + r.status), env));
+    err.status = 502;
+    throw err;
+  }
+  return {
+    configured: true, testMode: key.startsWith('sk_test_'), sessionId: j.id,
+    paid: j.payment_status === 'paid', paymentStatus: j.payment_status || null,
+    status: j.status || null, amountTotal: j.amount_total, currency: j.currency,
+    orderId: (j.metadata && j.metadata.order_id) || j.client_reference_id || null,
+  };
+}
+
+function orderEmailContent(opts) {
+  const o = opts || {};
+  const order = o.order || {};
+  const subject = 'Linn Eats order #' + order.id + ' confirmed 🎉';
+  const itemLines = (order.items || []).map(
+    (i) => '• ' + i.name + ' × ' + i.qty + ' — £' + (Number(i.price) * i.qty).toFixed(2));
+  const lines = [
+    'Hello ' + (order.customer_name || 'there') + ',',
+    '',
+    'Your order from ' + (o.restaurantName || order.restaurant_name || 'Linn Eats') + ' is confirmed.',
+    '',
+    ...itemLines,
+    '',
+    'Subtotal: £' + Number(order.subtotal || 0).toFixed(2),
+    Number(order.discount) > 0 ? 'Discount: −£' + Number(order.discount).toFixed(2) : '',
+    'Delivery fee: £' + Number(order.delivery_fee || 0).toFixed(2),
+    'Total: £' + Number(order.total || 0).toFixed(2),
+    order.loyalty_points ? 'Loyalty points earned: +' + order.loyalty_points : '',
+    'Delivery to: ' + (order.address || ''),
+    order.scheduled_for ? 'Scheduled for: ' + new Date(order.scheduled_for).toLocaleString('en-GB') : '',
+    '',
+    o.paymentNote || 'Demo payment — no real money was taken.',
+    'Track your order in the Linn Eats app. Enjoy your meal! 😋',
+  ];
+  const text = lines.filter((x) => x !== '').join('\n');
+  const html = '<div style="font-family:system-ui,sans-serif;line-height:1.6"><h2>'
+    + escHtml(subject) + '</h2>'
+    + lines.filter(Boolean).map((l) => '<p>' + escHtml(l) + '</p>').join('') + '</div>';
+  return { subject, text, html };
+}
+
+/* Send one email via Resend when RESEND_API_KEY + EMAIL_FROM are set.
+   Otherwise (or on provider failure) report queued — the caller stores the
+   email_queue row; nothing is ever faked as sent. */
+async function sendEmail(opts) {
+  const o = opts || {};
+  const env = o.env || process.env;
+  const key = String(env.RESEND_API_KEY || '').trim();
+  const from = String(env.EMAIL_FROM || '').trim();
+  if (!key || !from) {
+    return {
+      configured: false, queued: true, sent: false,
+      note: 'queued — no mail provider configured',
+    };
+  }
+  if (!validEmail(o.to)) {
+    return { configured: true, queued: true, sent: false, note: 'queued — recipient email invalid' };
+  }
+  try {
+    const fetchImpl = o.fetchImpl || fetch;
+    const r = await fetchImpl('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        from, to: [o.to], subject: o.subject, html: o.html || undefined, text: o.text || undefined,
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      return {
+        configured: true, queued: true, sent: false,
+        note: 'queued — Resend send failed: ' + stripSecrets(j.message || j.name || ('HTTP ' + r.status), env),
+      };
+    }
+    return {
+      configured: true, queued: false, sent: true, providerId: j.id || null,
+      note: 'Confirmation email sent via Resend.',
+    };
+  } catch (e) {
+    return {
+      configured: true, queued: true, sent: false,
+      note: 'queued — Resend unreachable: ' + stripSecrets(e.message, env),
+    };
+  }
+}
+async function sendOrderEmail(opts) {
+  const o = opts || {};
+  const content = orderEmailContent(o);
+  const result = await sendEmail({
+    env: o.env, fetchImpl: o.fetchImpl, to: o.to,
+    subject: content.subject, text: content.text, html: content.html,
+  });
+  return { ...result, subject: content.subject, text: content.text };
+}
+
+
 module.exports = {
   SEED_RESTAURANTS, SEED_MENUS, SEED_PROMOS, ORDER_STATUSES, TRANSITIONS,
   CANNED_REPLIES, isConfigured, getPool, ensureSchema,
@@ -540,4 +764,6 @@ module.exports = {
   deliveryFeeFor, applyPromo, round2,
   sendJson, readBody, queryParams, str, posInt, money,
   mapRestaurant, mapMenuItem, mapOrder,
+  integrationsStatus, safeOrigin, stripSecrets, escHtml,
+  createStripeCheckout, verifyStripeSession, orderEmailContent, sendEmail, sendOrderEmail,
 };

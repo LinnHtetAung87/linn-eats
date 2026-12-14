@@ -145,10 +145,13 @@
             <label>Lng <input id="coLng" type="number" step="0.0001" min="-180" max="180"></label>
           </div>
         </div>
+        <input id="coEmail" type="email" maxlength="160" autocomplete="email" data-i18n-ph="emailForConfirmation" placeholder="Email for order confirmation (optional)">
         <fieldset class="pay-methods">
-          <legend data-i18n="payment">Payment (demo)</legend>
-          <label class="check"><input id="payCard" type="radio" name="pay" value="card" checked> 💳 <span data-i18n="payCard">Card</span></label>
+          <legend data-i18n="payment">Payment</legend>
+          <label class="check"><input id="payStripe" type="radio" name="pay" value="stripe"> 🔒 <span data-i18n="payStripe">Stripe test checkout</span></label>
+          <label class="check"><input id="payCard" type="radio" name="pay" value="card" checked> 💳 <span data-i18n="payCard">Demo card</span></label>
           <label class="check"><input id="payCash" type="radio" name="pay" value="cash"> 💵 <span data-i18n="payCash">Cash on delivery</span></label>
+          <p id="stripeNote" class="muted"></p>
         </fieldset>
         <div id="cardFields" class="stack">
           <input id="cardNumber" type="text" inputmode="numeric" maxlength="19" placeholder="4242 4242 4242 4242 (demo)">
@@ -192,6 +195,7 @@
       </div>
       <div id="trackItems" class="stack"></div>
       <div class="row-between grand"><span data-i18n="total">Total</span><span id="trackTotal"></span></div>
+      <p id="trackPayment" class="muted"></p>
       <div class="row-gap">
         <button id="trackChatBtn" class="pill-btn" type="button">💬 <span data-i18n="chatRider">Chat with rider</span></button>
         <button id="simulateBtn" class="pill-btn hidden" type="button" data-i18n="simulate">Simulate next step ▶</button>
@@ -258,7 +262,7 @@
 
       <div class="card stack">
         <h3 data-i18n="notificationQueues">Email / SMS queues</h3>
-        <p class="muted" data-i18n="queuesNote">Queued only — no mail/SMS provider configured yet, so nothing has been sent.</p>
+        <p id="adminQueuesNote" class="muted" data-i18n="queuesNote">Queued only — no mail/SMS provider configured yet, so nothing has been sent.</p>
         <h4>📧 Email queue</h4>
         <div id="adminEmailQueue" class="stack"></div>
         <h4>📱 SMS queue</h4>
@@ -482,7 +486,7 @@
   <button id="navMore" class="nav-btn" type="button">☰<span data-i18n="more">More</span></button>
 </nav>
 
-<footer class="footer">Linn Eats · demo payment only · <span data-i18n="footerNote">Made with ❤️</span></footer>
+<footer class="footer">Linn Eats · Stripe test / demo payment — no real money · <span data-i18n="footerNote">Made with ❤️</span></footer>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
 <script src="app.js"></script>

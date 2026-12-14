@@ -6,7 +6,17 @@
  *   GET  ?action=restaurants                     -> restaurants, each with menu[]
  *   GET  ?action=menu&restaurant_id=N            -> menu items for one restaurant
  *   GET  ?action=promos                          -> active promo codes
- *   POST ?action=order                           -> place order (prices re-checked in DB)
+ *   POST ?action=order                           -> place order (prices re-checked in DB).
+ *      payment_method: 'cash' | 'card' (demo) | 'stripe'. Stripe only when
+ *      STRIPE_SECRET_KEY is set: order is created pending_payment and the
+ *      response carries stripe.checkoutUrl to redirect to; unconfigured
+ *      falls back to demo payment (configured:false, order placed).
+ *   POST ?action=stripe_return {order_id,result,session_id}
+ *      -> browser return from Stripe Checkout (?payment=success|cancel&
+ *         order=N&session_id=cs_...). Success is verified server-side
+ *         (session paid + amount + currency + order ref) before the order
+ *         becomes placed/paid and the confirmation email is sent/queued;
+ *         cancel marks a pending order cancelled. Idempotent on repeat.
  *   GET  ?action=order&id=N                      -> one order + items (tracking)
  *   GET  ?action=reviews&restaurant_id=N         -> reviews for a restaurant
  *   POST ?action=review                          -> add review {restaurant_id,author,rating,comment}
@@ -26,9 +36,11 @@
  *   POST ?action=owner_order_status {id,status,rider_name?}
  *   POST/DELETE ?action=owner_menu_item   POST ?action=owner_restaurant {is_open,...}
  *   GET  ?action=owner_analytics
- * Email/SMS are queued only (email_queue/sms_queue) until a provider is
- * configured — admin reads them via ?action=admin_queues. Nothing is faked
- * as sent.
+ * Email: Resend when RESEND_API_KEY + EMAIL_FROM are set (order confirmation
+ * sent for real, email_queue row status 'sent'); otherwise queued only in
+ * email_queue with status 'queued — no mail provider configured'. SMS is
+ * queue-only. Admin reads both via ?action=admin_queues. Nothing is faked
+ * as sent, and integration keys never appear in responses or logs.
  * Admin / rider (header x-admin-password, fails closed if ADMIN_PASSWORD unset):
  *   GET  ?action=orders[&status=ready]           -> all orders + items
  *   POST ?action=order_status {id,status,rider_name?}
@@ -102,27 +114,65 @@ async function notify(db, orderId, title, body, userId) {
   await db.query('INSERT INTO notifications (order_id, title, body, user_id) VALUES ($1,$2,$3,$4)',
     [orderId || null, title, body || '', userId || null]);
 }
-/* In-app notification + queued email/SMS rows. Queues are honest: status
-   says no provider is configured; nothing is marked sent. */
-async function notifyOrder(db, order, title, body) {
-  const userId = order.user_id || null;
-  await notify(db, order.id, title, body, userId);
-  let email = null;
-  if (userId) {
-    const u = await db.query('SELECT email FROM users WHERE id = $1', [userId]);
-    if (u.rows.length) email = u.rows[0].email;
+async function orderEmailAddress(db, order) {
+  if (order.customer_email) return order.customer_email;
+  if (order.user_id) {
+    const u = await db.query('SELECT email FROM users WHERE id = $1', [order.user_id]);
+    if (u.rows.length) return u.rows[0].email;
   }
-  if (email) {
-    await db.query(
-      `INSERT INTO email_queue (user_id, order_id, to_email, subject, body, status)
-       VALUES ($1,$2,$3,$4,$5,'queued — no mail provider configured')`,
-      [userId, order.id, email, `Linn Eats: ${title}`, body || '']);
+  return null;
+}
+/* Send via Resend when configured, else queue. Always records an
+   email_queue row ('sent' + provider_id/sent_at, or the honest queued
+   status) and mirrors the outcome onto orders.email_status. */
+async function queueOrSendEmail(db, order, mail) {
+  const to = mail.to || await orderEmailAddress(db, order);
+  if (!to) {
+    await db.query('UPDATE orders SET email_status = $1 WHERE id = $2', ['no_email', order.id]);
+    return { configured: D.integrationsStatus().emailConfigured, queued: false, sent: false, note: 'no account/guest email' };
   }
+  const result = await D.sendEmail({ to, subject: mail.subject, text: mail.text, html: mail.html });
+  const status = result.sent ? 'sent' : result.note;
+  await db.query(
+    `INSERT INTO email_queue (user_id, order_id, to_email, subject, body, status, provider_id, sent_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7, CASE WHEN $8 THEN now() ELSE NULL END)`,
+    [order.user_id || null, order.id, to, mail.subject, mail.text || '', status,
+     result.providerId || null, !!result.sent]);
+  await db.query('UPDATE orders SET email_status = $1 WHERE id = $2',
+    [result.sent ? 'sent' : 'queued', order.id]);
+  return result;
+}
+/* Order-confirmed fan-out: in-app notification + confirmation email
+   (Resend or queue) + queued SMS. Returns the email outcome. */
+async function notifyOrderPlaced(db, order, paymentNote) {
+  const title = `Order #${order.id} placed 🎉`;
+  const body = `${order.restaurant_name || 'Linn Eats'} · £${Number(order.total).toFixed(2)}`
+    + (order.loyalty_points ? ` · +${order.loyalty_points} loyalty points` : '');
+  await notify(db, order.id, title, body, order.user_id || null);
+  const content = D.orderEmailContent({ order, restaurantName: order.restaurant_name, paymentNote });
+  const email = await queueOrSendEmail(db, order, content);
   if (order.phone) {
     await db.query(
       `INSERT INTO sms_queue (user_id, order_id, to_phone, body, status)
        VALUES ($1,$2,$3,$4,'queued — no SMS provider configured')`,
-      [userId, order.id, order.phone, `${title} — ${body || ''}`.trim()]);
+      [order.user_id || null, order.id, order.phone, `${title} — ${body}`]);
+  }
+  return email;
+}
+/* In-app notification + email/SMS for status updates. Email goes via Resend
+   when configured, else stays queued; SMS is queue-only. */
+async function notifyOrder(db, order, title, body) {
+  await notify(db, order.id, title, body, order.user_id || null);
+  await queueOrSendEmail(db, order, {
+    subject: `Linn Eats: ${title}`, text: body || '',
+    html: '<div style="font-family:system-ui,sans-serif;line-height:1.6"><p>'
+      + D.escHtml(body || '') + '</p></div>',
+  });
+  if (order.phone) {
+    await db.query(
+      `INSERT INTO sms_queue (user_id, order_id, to_phone, body, status)
+       VALUES ($1,$2,$3,$4,'queued — no SMS provider configured')`,
+      [order.user_id || null, order.id, order.phone, `${title} — ${body || ''}`.trim()]);
   }
 }
 
@@ -136,7 +186,10 @@ async function updateOrderStatus(db, id, status, riderName) {
   }
   await db.query(
     `UPDATE orders SET status = $1,
-       rider_name = COALESCE($2, rider_name), updated_at = now() WHERE id = $3`,
+       rider_name = COALESCE($2, rider_name),
+       payment_status = CASE WHEN $1 = 'cancelled' AND payment_status = 'pending'
+                             THEN 'cancelled' ELSE payment_status END,
+       updated_at = now() WHERE id = $3`,
     [status, riderName || null, id]);
   const labels = {
     preparing: 'Your order is being prepared 🍳',
@@ -157,7 +210,7 @@ async function analytics(db, restaurantId) {
   const byDay = await db.query(
     `SELECT to_char(date_trunc('day', created_at), 'YYYY-MM-DD') AS day,
             COUNT(*)::int AS orders, COALESCE(SUM(total),0)::float AS sales
-     FROM orders WHERE status <> 'cancelled'
+     FROM orders WHERE status NOT IN ('cancelled','pending_payment')
        AND created_at >= now() - interval '14 days'
        AND ($1::int IS NULL OR restaurant_id = $1)
      GROUP BY 1 ORDER BY 1`, [rid]);
@@ -165,12 +218,12 @@ async function analytics(db, restaurantId) {
     `SELECT COALESCE(r.name,'(deleted)') AS restaurant,
             COUNT(*)::int AS orders, COALESCE(SUM(o.total),0)::float AS sales
      FROM orders o LEFT JOIN restaurants r ON r.id = o.restaurant_id
-     WHERE o.status <> 'cancelled' AND ($1::int IS NULL OR o.restaurant_id = $1)
+     WHERE o.status NOT IN ('cancelled','pending_payment') AND ($1::int IS NULL OR o.restaurant_id = $1)
      GROUP BY 1 ORDER BY sales DESC`, [rid]);
   const totals = await db.query(
     `SELECT COUNT(*)::int AS orders,
-            COALESCE(SUM(total) FILTER (WHERE status <> 'cancelled'),0)::float AS sales,
-            COALESCE(AVG(total) FILTER (WHERE status <> 'cancelled'),0)::float AS avg_order
+            COALESCE(SUM(total) FILTER (WHERE status NOT IN ('cancelled','pending_payment')),0)::float AS sales,
+            COALESCE(AVG(total) FILTER (WHERE status NOT IN ('cancelled','pending_payment')),0)::float AS avg_order
      FROM orders WHERE ($1::int IS NULL OR restaurant_id = $1)`, [rid]);
   const byStatus = await db.query(
     `SELECT status, COUNT(*)::int AS n FROM orders
@@ -226,10 +279,16 @@ async function handleRequest(req, res, pre) {
   if (pre.bodyInvalid) return D.sendJson(res, 400, { error: 'invalid JSON body' });
 
   if (action === 'status' || action === '') {
+    const integ = D.integrationsStatus();
     return D.sendJson(res, 200, {
       ok: true, app: 'linn-eats',
       configured: D.isConfigured(), admin_configured: D.adminConfigured(),
-      accounts: true, email_provider_configured: false, sms_provider_configured: false,
+      accounts: true,
+      integrations: integ,
+      stripe_configured: integ.stripeConfigured,
+      stripe_test_mode: integ.stripeTestMode,
+      email_provider_configured: integ.emailConfigured,
+      sms_provider_configured: false,
     });
   }
   if (!D.isConfigured()) {
@@ -293,7 +352,7 @@ async function handleRequest(req, res, pre) {
         });
       }
       case 'restaurants': {
-        return D.sendJson(res, 200, { configured: true, restaurants: await fetchRestaurantsWithMenu(db) });
+        return D.sendJson(res, 200, { configured: true, integrations: D.integrationsStatus(), restaurants: await fetchRestaurantsWithMenu(db) });
       }
       case 'menu': {
         const rid = D.posInt(q.get('restaurant_id'));
@@ -323,7 +382,13 @@ async function handleRequest(req, res, pre) {
         const name = D.str(body.customer_name, 80);
         const phone = D.str(body.phone, 30);
         const address = D.str(body.address, 300);
-        const payment = body.payment_method === 'cash' ? 'cash' : 'card';
+        const wantStripe = body.payment_method === 'stripe';
+        const payment = body.payment_method === 'cash' ? 'cash'
+          : wantStripe ? 'stripe' : 'card';
+        const customerEmail = D.str(body.customer_email, 160).toLowerCase() || null;
+        if (customerEmail && !D.validEmail(customerEmail)) {
+          return D.sendJson(res, 400, { error: 'customer_email is not a valid email' });
+        }
         const distanceKm = Math.min(30, Math.max(0, Number(body.distance_km) || 2));
         const promoCode = D.str(body.promo_code, 30).toUpperCase() || null;
         const customerLat = coord(body.customer_lat, -90, 90);
@@ -377,19 +442,63 @@ async function handleRequest(req, res, pre) {
         const fee = D.deliveryFeeFor(Number(rest.rows[0].delivery_fee), distanceKm);
         const priced = D.applyPromo(subtotal, fee, promo);
         const points = Math.floor(priced.total);
+        const integ = D.integrationsStatus();
+        /* Stripe only when configured; otherwise demo fallback (order placed
+           straight away, clearly labelled). Loyalty + confirmation email
+           wait until the Stripe return is verified server-side. */
+        const useStripe = wantStripe && integ.stripeConfigured && priced.total > 0;
+        const effectivePayment = useStripe ? 'stripe' : payment === 'cash' ? 'cash' : 'card';
+        const paymentProvider = useStripe ? 'stripe' : payment === 'cash' ? 'cash' : 'demo';
+        const paymentStatus = useStripe ? 'pending'
+          : payment === 'cash' ? 'cash_on_delivery' : 'demo_paid';
         const ins = await db.query(
           `INSERT INTO orders (restaurant_id, customer_name, phone, address, payment_method,
              scheduled_for, status, subtotal, discount, delivery_fee, total, promo_code,
-             distance_km, loyalty_points, user_id, customer_lat, customer_lng)
-           VALUES ($1,$2,$3,$4,$5,$6,'placed',$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
-          [restaurantId, name, phone, address, payment, scheduledFor, subtotal,
+             distance_km, loyalty_points, user_id, customer_lat, customer_lng,
+             payment_status, payment_provider, customer_email, points_awarded)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21) RETURNING id`,
+          [restaurantId, name, phone, address, effectivePayment, scheduledFor,
+           useStripe ? 'pending_payment' : 'placed', subtotal,
            priced.discount, priced.delivery_fee, priced.total, promoCode, distanceKm, points,
-           accountUser ? accountUser.id : null, customerLat, customerLng]);
+           accountUser ? accountUser.id : null, customerLat, customerLng,
+           paymentStatus, paymentProvider,
+           customerEmail || (accountUser ? accountUser.email : null), !useStripe]);
         const orderId = ins.rows[0].id;
         for (const line of lines) {
           await db.query(
             'INSERT INTO order_items (order_id, menu_item_id, name, price, qty) VALUES ($1,$2,$3,$4,$5)',
             [orderId, line.menu_item_id, line.name, line.price, line.qty]);
+        }
+        if (useStripe) {
+          try {
+            const checkout = await D.createStripeCheckout({
+              order: { id: orderId, total: priced.total },
+              restaurantName: rest.rows[0].name,
+              customerEmail: customerEmail || (accountUser ? accountUser.email : null),
+              origin: D.str(body.origin, 200),
+            });
+            await db.query('UPDATE orders SET stripe_session_id = $1, updated_at = now() WHERE id = $2',
+              [checkout.sessionId, orderId]);
+            return D.sendJson(res, 201, {
+              configured: true, order: await fetchOrder(db, orderId), loyalty_balance: null,
+              demoPayment: false,
+              stripe: {
+                configured: true, testMode: checkout.testMode,
+                sessionId: checkout.sessionId, checkoutUrl: checkout.checkoutUrl,
+              },
+              email: {
+                configured: integ.emailConfigured, queued: false, sent: false,
+                note: 'Confirmation email sends after Stripe payment completes.',
+              },
+            });
+          } catch (e) {
+            await db.query(
+              `UPDATE orders SET status = 'cancelled', payment_status = 'failed', updated_at = now()
+               WHERE id = $1`, [orderId]);
+            return D.sendJson(res, e.status || 502, {
+              configured: true, error: D.stripSecrets(e.message), order_id: orderId,
+            });
+          }
         }
         let loyaltyBalance = null;
         if (accountUser) {
@@ -399,15 +508,110 @@ async function handleRequest(req, res, pre) {
           loyaltyBalance = upd.rows[0].loyalty_points;
         }
         const placedOrder = await fetchOrder(db, orderId);
-        await notifyOrder(db, placedOrder, `Order #${orderId} placed 🎉`,
-          `${rest.rows[0].name} · £${priced.total.toFixed(2)} · +${points} loyalty points`);
+        const paymentNote = wantStripe && !integ.stripeConfigured
+          ? 'Stripe is not configured yet, so demo payment was used — no real money was taken.'
+          : payment === 'cash'
+            ? 'Cash on delivery — please have £' + priced.total.toFixed(2) + ' ready.'
+            : 'Demo payment — no real money was taken.';
+        const email = await notifyOrderPlaced(db, placedOrder, paymentNote);
         return D.sendJson(res, 201, {
-          configured: true, order: placedOrder, loyalty_balance: loyaltyBalance,
+          configured: true, order: await fetchOrder(db, orderId),
+          loyalty_balance: loyaltyBalance, demoPayment: payment !== 'cash',
+          stripe: wantStripe
+            ? { configured: false, note: 'Stripe not configured (STRIPE_SECRET_KEY unset) — demo payment used.' }
+            : { configured: integ.stripeConfigured, testMode: integ.stripeTestMode },
+          email,
           notification_channels: {
             in_app: true,
-            email: accountUser ? 'queued — no mail provider configured' : 'no account email (guest checkout)',
+            email: email.sent ? 'sent via Resend' : email.note,
             sms: 'queued — no SMS provider configured',
           },
+        });
+      }
+      case 'stripe_return': {
+        const orderId = D.posInt(body.order_id || body.order || q.get('order'));
+        const result = D.str(body.result || body.payment || q.get('payment') || '', 20);
+        if (!orderId) return D.sendJson(res, 400, { error: 'order_id required' });
+        const found = await db.query('SELECT * FROM orders WHERE id = $1', [orderId]);
+        if (!found.rows.length) return D.sendJson(res, 404, { error: 'order not found' });
+        const row = found.rows[0];
+        if (result === 'cancel') {
+          if (row.status === 'pending_payment') {
+            await db.query(
+              `UPDATE orders SET status = 'cancelled', payment_status = 'cancelled', updated_at = now()
+               WHERE id = $1`, [orderId]);
+            return D.sendJson(res, 200, {
+              configured: true, cancelled: true, order: await fetchOrder(db, orderId),
+              note: 'Stripe checkout cancelled — order cancelled, no payment taken.',
+            });
+          }
+          return D.sendJson(res, 200, {
+            configured: true, cancelled: false, order: await fetchOrder(db, orderId),
+            note: 'Order was not pending payment; nothing changed.',
+          });
+        }
+        if (row.payment_status === 'paid' && row.status !== 'pending_payment') {
+          return D.sendJson(res, 200, {
+            configured: true, paid: true, alreadyConfirmed: true,
+            order: await fetchOrder(db, orderId),
+          });
+        }
+        const sessionId = D.str(body.session_id || q.get('session_id') || '', 200) || row.stripe_session_id;
+        let verified;
+        try {
+          verified = await D.verifyStripeSession(sessionId);
+        } catch (e) {
+          return D.sendJson(res, e.status || 502, { configured: true, error: D.stripSecrets(e.message) });
+        }
+        if (!verified.configured) {
+          return D.sendJson(res, 503, { configured: true, error: verified.note });
+        }
+        if (verified.orderId && String(verified.orderId) !== String(orderId)) {
+          return D.sendJson(res, 400, { configured: true, error: 'Stripe session does not match this order' });
+        }
+        if (row.stripe_session_id && verified.sessionId !== row.stripe_session_id) {
+          return D.sendJson(res, 400, { configured: true, error: 'Stripe session does not match this order' });
+        }
+        if (!verified.paid) {
+          return D.sendJson(res, 200, {
+            configured: true, paid: false, order: await fetchOrder(db, orderId),
+            note: 'Stripe payment not completed yet.',
+          });
+        }
+        if (verified.currency && verified.currency !== 'gbp') {
+          return D.sendJson(res, 400, { configured: true, error: 'Stripe currency does not match order currency' });
+        }
+        if (verified.amountTotal != null
+            && verified.amountTotal !== Math.round(Number(row.total) * 100)) {
+          return D.sendJson(res, 400, { configured: true, error: 'Stripe amount does not match order total' });
+        }
+        /* Conditional update: only the first verified return confirms the
+           order, awards points and sends the confirmation email. */
+        const upd = await db.query(
+          `UPDATE orders SET status = 'placed', payment_status = 'paid',
+             stripe_session_id = $1, points_awarded = TRUE, updated_at = now()
+           WHERE id = $2 AND status IN ('pending_payment', 'cancelled') RETURNING id`,
+          [verified.sessionId, orderId]);
+        if (!upd.rows.length) {
+          return D.sendJson(res, 200, {
+            configured: true, paid: true, alreadyConfirmed: true,
+            order: await fetchOrder(db, orderId),
+          });
+        }
+        let loyaltyBalance = null;
+        if (row.user_id && !row.points_awarded && row.loyalty_points) {
+          const u = await db.query(
+            'UPDATE users SET loyalty_points = loyalty_points + $1, updated_at=now() WHERE id=$2 RETURNING loyalty_points',
+            [row.loyalty_points, row.user_id]);
+          if (u.rows.length) loyaltyBalance = u.rows[0].loyalty_points;
+        }
+        const confirmedOrder = await fetchOrder(db, orderId);
+        const email = await notifyOrderPlaced(db, confirmedOrder, verified.testMode
+          ? 'Stripe TEST payment completed — no real money was taken.'
+          : 'Stripe payment completed.');
+        return D.sendJson(res, 200, {
+          configured: true, paid: true, testMode: verified.testMode,
+          order: await fetchOrder(db, orderId), loyalty_balance: loyaltyBalance, email,
         });
       }
       case 'orders': {
@@ -690,10 +894,13 @@ async function handleRequest(req, res, pre) {
         if (!requireAdmin(req, res)) return;
         const emails = await db.query('SELECT * FROM email_queue ORDER BY created_at DESC LIMIT 100');
         const sms = await db.query('SELECT * FROM sms_queue ORDER BY created_at DESC LIMIT 100');
+        const integ = D.integrationsStatus();
         return D.sendJson(res, 200, {
-          configured: true,
-          email_provider_configured: false, sms_provider_configured: false,
-          note: 'Queued only — no mail/SMS provider configured; nothing has been sent.',
+          configured: true, integrations: integ,
+          email_provider_configured: integ.emailConfigured, sms_provider_configured: false,
+          note: integ.emailConfigured
+            ? 'Resend configured — confirmation emails are sent; failed/unconfigured ones stay queued. SMS is queue-only.'
+            : 'Queued only — no mail/SMS provider configured; nothing has been sent.',
           email_queue: emails.rows, sms_queue: sms.rows,
         });
       }
@@ -802,3 +1009,5 @@ module.exports.fetchOrders = fetchOrders;
 module.exports.updateOrderStatus = updateOrderStatus;
 module.exports.analytics = analytics;
 module.exports.notifyOrder = notifyOrder;
+module.exports.notifyOrderPlaced = notifyOrderPlaced;
+module.exports.queueOrSendEmail = queueOrSendEmail;

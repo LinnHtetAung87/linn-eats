@@ -8,6 +8,8 @@
  *   get_orders            (password) recent orders, optional {status}
  *   get_analytics         (password) sales by day/restaurant + totals
  *   update_order_status   (password) {id, status, rider_name?}
+ *   get_integrations      (public)  Stripe/Resend configured booleans (no keys)
+ * 7 tools total.
  * Password = x-admin-password header vs ADMIN_PASSWORD env; fails closed
  * (error -32001) when unset or wrong. Unknown method/tool -> -32601,
  * bad params -> -32602, DB not configured -> -32002. */
@@ -32,7 +34,7 @@ const TOOLS = [
   },
   {
     name: 'get_order_status',
-    description: 'Get one order by id: status (placed/preparing/ready/on_the_way/delivered/cancelled), items and totals.',
+    description: 'Get one order by id: status (pending_payment/placed/preparing/ready/on_the_way/delivered/cancelled), payment/email status, items and totals.',
     inputSchema: {
       type: 'object',
       properties: { id: { type: 'integer', description: 'Order id' } },
@@ -65,6 +67,11 @@ const TOOLS = [
       required: ['id', 'status'],
     },
   },
+  {
+    name: 'get_integrations',
+    description: 'Stripe (test checkout) and Resend (email) integration status as configured booleans only — never keys or secrets.',
+    inputSchema: { type: 'object', properties: {} },
+  },
 ];
 const PASSWORD_TOOLS = new Set(['get_orders', 'get_analytics', 'update_order_status']);
 
@@ -87,6 +94,13 @@ async function callTool(req, res, id, name, args) {
   if (PASSWORD_TOOLS.has(name)) {
     if (!D.adminConfigured()) return rpcError(res, id, -32001, 'ADMIN_PASSWORD is not set on the server');
     if (!D.checkPassword(req)) return rpcError(res, id, -32001, 'unauthorized: wrong or missing x-admin-password');
+  }
+  if (name === 'get_integrations') {
+    /* Booleans only, works without a DB — keys are never exposed. */
+    return toolText(res, id, {
+      app: 'linn-eats', configured: D.isConfigured(),
+      integrations: D.integrationsStatus(),
+    });
   }
   if (!D.isConfigured()) {
     return rpcError(res, id, -32002, 'DATABASE_URL is not set (configured:false)');
