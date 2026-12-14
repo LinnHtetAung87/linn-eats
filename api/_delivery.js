@@ -234,15 +234,27 @@ CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash);
 CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders(user_id);
 CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON notifications(user_id);
 CREATE INDEX IF NOT EXISTS idx_email_queue_created ON email_queue(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_sms_queue_created ON sms_queue(created_at DESC);`;
+CREATE INDEX IF NOT EXISTS idx_sms_queue_created ON sms_queue(created_at DESC);
+CREATE TABLE IF NOT EXISTS api_logs (
+  id SERIAL PRIMARY KEY,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  action TEXT NOT NULL DEFAULT '',
+  method TEXT NOT NULL DEFAULT 'GET',
+  status INT NOT NULL DEFAULT 0,
+  duration_ms INT NOT NULL DEFAULT 0,
+  ip_hash TEXT,
+  request_json JSONB,
+  response_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_api_logs_created ON api_logs(created_at DESC);`;
 
 let schemaReady = null;
 /* Create tables + seed restaurants/menu/promos when empty. Memoised per
    function instance; a failure clears the memo so the next request retries. */
-function ensureSchema() {
+function ensureSchema(dbOverride) {
   if (!schemaReady) {
     schemaReady = (async () => {
-      const db = getPool();
+      const db = dbOverride || getPool();
       if (!db) throw new Error('DATABASE_URL is not set');
       await db.query(SCHEMA_SQL);
       const { rows } = await db.query('SELECT COUNT(*)::int AS n FROM restaurants');
@@ -362,6 +374,61 @@ async function userFromRequest(db, req) {
   return rows[0] || null;
 }
 
+/* ---------------- Server-side API log ------------------------------------- */
+/* Same redaction keys as the frontend log in app.js. Headers (admin
+   password / Bearer token) are never logged at all. */
+const API_LOG_TEXT_LIMIT = 4096;
+function redactForLog(value, key) {
+  if (key && /pass(word)?|token|secret|authorization|api[_-]?key|card|cvv|cvc/i.test(key)) return '[redacted]';
+  if (Array.isArray(value)) return value.map((v) => redactForLog(v, ''));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = redactForLog(v, k);
+    return out;
+  }
+  return value;
+}
+function truncateLogText(text) {
+  const str = String(text == null ? '' : text);
+  return str.length > API_LOG_TEXT_LIMIT
+    ? str.slice(0, API_LOG_TEXT_LIMIT) + '…[truncated]'
+    : str;
+}
+/* Pseudonymous client id: SHA-256 of the IP, truncated. The raw IP is
+   never stored. */
+function ipHash(req) {
+  const headers = (req && req.headers) || {};
+  const forwarded = String(headers['x-forwarded-for'] || '').split(',')[0].trim();
+  const ip = forwarded || String(headers['x-real-ip'] || '').trim()
+    || (req && req.socket && req.socket.remoteAddress) || '';
+  if (!ip) return null;
+  return crypto.createHash('sha256').update(ip).digest('hex').slice(0, 16);
+}
+async function pruneApiLogs(db) {
+  await db.query(`DELETE FROM api_logs WHERE created_at < now() - interval '30 days'`);
+}
+/* Insert one log row; ~2% of writes also prune rows older than 30 days.
+   Callers fire-and-forget this and swallow errors so logging can never
+   break (or delay) the actual API response. */
+async function writeApiLog(db, entry) {
+  const insert = () => db.query(
+    `INSERT INTO api_logs (action, method, status, duration_ms, ip_hash, request_json, response_json)
+     VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)`,
+    [entry.action || '', entry.method || 'GET', entry.status || 0,
+     entry.duration_ms || 0, entry.ip_hash || null,
+     entry.request_json == null ? null : JSON.stringify(entry.request_json),
+     entry.response_json == null ? null : String(entry.response_json)]);
+  try {
+    await insert();
+  } catch (_) {
+    /* Table may not exist yet (e.g. very first request is action=status,
+       which returns before ensureSchema). Create schema, retry once. */
+    await ensureSchema(db);
+    await insert();
+  }
+  if (Math.random() < 0.02) await pruneApiLogs(db);
+}
+
 /* ---------------- Pricing (mirrored in app.js) ---------------------------- */
 /* Delivery fee = restaurant base fee + distance surcharge tier. */
 function deliveryFeeFor(baseFee, distanceKm) {
@@ -469,6 +536,7 @@ module.exports = {
   CANNED_REPLIES, isConfigured, getPool, ensureSchema,
   adminConfigured, checkPassword, hashPassword, verifyPassword, newSessionToken,
   hashToken, slugify, validEmail, mapUser, createSession, bearerToken, userFromRequest,
+  redactForLog, truncateLogText, ipHash, pruneApiLogs, writeApiLog,
   deliveryFeeFor, applyPromo, round2,
   sendJson, readBody, queryParams, str, posInt, money,
   mapRestaurant, mapMenuItem, mapOrder,

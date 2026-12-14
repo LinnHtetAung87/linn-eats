@@ -429,7 +429,18 @@
     <button id="apiLogBackBtn" class="ghost-btn" type="button">← <span data-i18n="back">Back</span></button>
     <h2 class="section-title">📜 <span data-i18n="apiLog">API Log</span></h2>
     <div class="card stack">
-      <p class="muted" data-i18n="apiLogHint">Frontend log only: every API call from this browser is stored here (latest 200). Passwords and tokens are redacted. There is no server-side log yet.</p>
+      <p class="muted" data-i18n="apiLogHint">Frontend: every API call from this browser (latest 200). Server: every API call stored in the database (latest 200, admin password required). Passwords and tokens are redacted in both.</p>
+      <div class="row-gap">
+        <button class="pill-btn api-log-tab active" type="button" data-tab="frontend" data-i18n="frontendLog">Frontend</button>
+        <button class="pill-btn api-log-tab" type="button" data-tab="server" data-i18n="serverLog">Server</button>
+      </div>
+      <div id="apiLogServerRow" class="stack hidden">
+        <div class="row-gap">
+          <input id="apiLogAdminPass" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" data-i18n-ph="adminPassPh" placeholder="Admin password">
+          <button id="apiLogServerLoadBtn" class="primary-btn" type="button" data-i18n="loadServerLog">Load server log</button>
+        </div>
+        <p id="apiLogServerMsg" class="muted"></p>
+      </div>
       <input id="apiLogSearch" type="search" data-i18n-ph="apiLogSearchPh" placeholder="Search action, status or JSON…">
       <div class="row-gap">
         <button class="pill-btn api-log-filter active" type="button" data-filter="all" data-i18n="all">All</button>

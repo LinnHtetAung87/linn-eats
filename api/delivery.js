@@ -37,6 +37,15 @@
  *   POST ?action=admin_menu_item {id?,restaurant_id,name,price,...} (upsert)
  *   DELETE ?action=admin_menu_item&id=N
  *   GET  ?action=analytics                       -> sales by day / restaurant, totals
+ *   GET  ?action=api_log[&filter=all|errors|ok]  -> latest 200 server API logs
+ *   DELETE ?action=api_log_clear                 -> delete all server API logs
+ *
+ * Every action (except api_log / api_log_clear themselves) is written to
+ * the api_logs table by the wrapper below: action, method, status,
+ * duration, hashed IP, redacted request JSON and truncated response JSON.
+ * Logging is fire-and-forget and can never break the response; rows older
+ * than 30 days are pruned occasionally. Passwords/tokens are redacted and
+ * headers are never logged.
  *
  * If DATABASE_URL is unset every action except status returns
  * 503 {configured:false,...} so the frontend can fall back to bundled seeds.
@@ -209,16 +218,12 @@ function coord(v, min, max) {
   return Number.isFinite(n) && n >= min && n <= max ? n : null;
 }
 
-async function handler(req, res) {
-  const q = D.queryParams(req);
-  let action = q.get('action') || '';
-  const method = (req.method || 'GET').toUpperCase();
-  let body = {};
-  if (method !== 'GET' && method !== 'DELETE') {
-    body = await D.readBody(req);
-    if (body === null) return D.sendJson(res, 400, { error: 'invalid JSON body' });
-    if (!action && typeof body.action === 'string') action = body.action;
-  }
+async function handleRequest(req, res, pre) {
+  const q = pre.q;
+  const action = pre.action;
+  const method = pre.method;
+  const body = pre.body;
+  if (pre.bodyInvalid) return D.sendJson(res, 400, { error: 'invalid JSON body' });
 
   if (action === 'status' || action === '') {
     return D.sendJson(res, 200, {
@@ -692,6 +697,35 @@ async function handler(req, res) {
           email_queue: emails.rows, sms_queue: sms.rows,
         });
       }
+      case 'api_log': {
+        if (!requireAdmin(req, res)) return;
+        const filter = ['errors', 'ok'].includes(q.get('filter')) ? q.get('filter') : 'all';
+        const forAction = D.str(q.get('for_action') || '', 60);
+        const limit = Math.min(200, D.posInt(q.get('limit')) || 200);
+        const clauses = [];
+        const params = [];
+        if (filter === 'errors') clauses.push('(status < 200 OR status >= 300)');
+        if (filter === 'ok') clauses.push('(status >= 200 AND status < 300)');
+        if (forAction) { params.push(forAction); clauses.push(`action = $${params.length}`); }
+        params.push(limit);
+        const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
+        const { rows } = await db.query(
+          `SELECT id, created_at, action, method, status, duration_ms, ip_hash,
+                  request_json, response_json
+           FROM api_logs ${where} ORDER BY created_at DESC, id DESC LIMIT $${params.length}`,
+          params);
+        return D.sendJson(res, 200, { configured: true, filter, logs: rows });
+      }
+      case 'api_log_clear': {
+        if (!requireAdmin(req, res)) return;
+        if (method !== 'DELETE') {
+          return D.sendJson(res, 405, { error: 'api_log_clear requires DELETE' });
+        }
+        const del = await db.query('DELETE FROM api_logs');
+        return D.sendJson(res, 200, {
+          configured: true, ok: true, deleted: del.rowCount == null ? null : del.rowCount,
+        });
+      }
       default:
         return D.sendJson(res, 400, { error: `unknown action: ${action}` });
     }
@@ -701,7 +735,67 @@ async function handler(req, res) {
   }
 }
 
+/* Wrapper: parse once, capture the response, then fire-and-forget a
+   server-side api_logs row for every action except api_log /
+   api_log_clear themselves (logging those would pollute / resurrect the
+   log being read or cleared). Logging errors are swallowed — the API
+   response is already sent and is never delayed or broken by the log. */
+const pendingApiLogs = new Set();
+async function handler(req, res) {
+  const started = Date.now();
+  const q = D.queryParams(req);
+  const method = (req.method || 'GET').toUpperCase();
+  let action = q.get('action') || '';
+  let body = {};
+  let bodyInvalid = false;
+  if (method !== 'GET' && method !== 'DELETE') {
+    body = await D.readBody(req);
+    if (body === null) { body = {}; bodyInvalid = true; }
+    if (!action && typeof body.action === 'string') action = body.action;
+  }
+
+  let responseText = '';
+  const originalEnd = res.end.bind(res);
+  res.end = (chunk, ...rest) => {
+    if (chunk != null) responseText += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+    return originalEnd(chunk, ...rest);
+  };
+
+  try {
+    await handleRequest(req, res, { q, action, method, body, bodyInvalid });
+  } catch (err) {
+    console.error('delivery api wrapper error', err);
+    if (!res.writableEnded) {
+      try { D.sendJson(res, 500, { configured: D.isConfigured(), error: 'server error' }); } catch (_) {}
+    }
+  } finally {
+    if (D.isConfigured() && action !== 'api_log' && action !== 'api_log_clear') {
+      let responseJson = responseText;
+      try {
+        responseJson = JSON.stringify(D.redactForLog(JSON.parse(responseText), ''));
+      } catch (_) { /* non-JSON response: log raw text, truncated below */ }
+      const query = {};
+      for (const [k, v] of q.entries()) query[k] = v;
+      const entry = {
+        action: action || 'status',
+        method,
+        status: res.statusCode || 0,
+        duration_ms: Math.max(0, Date.now() - started),
+        ip_hash: D.ipHash(req),
+        request_json: D.redactForLog({ query, body: bodyInvalid ? null : body }, ''),
+        response_json: D.truncateLogText(responseJson),
+      };
+      const pending = Promise.resolve()
+        .then(() => D.writeApiLog(D.getPool(), entry))
+        .catch(() => { /* logging must never break the API */ })
+        .finally(() => pendingApiLogs.delete(pending));
+      pendingApiLogs.add(pending);
+    }
+  }
+}
+
 module.exports = handler;
+module.exports._pendingApiLogs = pendingApiLogs; // test hook: await flush
 module.exports.fetchRestaurantsWithMenu = fetchRestaurantsWithMenu;
 module.exports.fetchOrder = fetchOrder;
 module.exports.fetchOrders = fetchOrders;

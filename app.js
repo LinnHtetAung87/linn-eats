@@ -51,7 +51,12 @@ const I18N = {
     notificationQueues: 'Email / SMS queues',
     queuesNote: 'Queued only — no mail/SMS provider configured yet, so nothing has been sent.',
     apiLog: 'API Log',
-    apiLogHint: 'Frontend log only: every API call from this browser is stored here (latest 200). Passwords and tokens are redacted. There is no server-side log yet.',
+    apiLogHint: 'Frontend: every API call from this browser (latest 200). Server: every API call stored in the database (latest 200, admin password required). Passwords and tokens are redacted in both.',
+    frontendLog: 'Frontend', serverLog: 'Server',
+    loadServerLog: 'Load server log',
+    serverLogPasswordHint: 'Enter the admin password to load the server log.',
+    serverLogStoredHint: 'Using the stored admin password. Press Load to refresh the server log.',
+    serverLogLoaded: 'Server log loaded.',
     apiLogSearchPh: 'Search action, status or JSON…', all: 'All', errors: 'Errors', ok: 'OK',
     copy: 'Copy', copied: 'Copied', exportJson: 'Export JSON', clearLog: 'Clear log',
     noApiLogs: 'No API calls match.', request: 'Request', response: 'Response', entries: 'entries',
@@ -101,7 +106,12 @@ const I18N = {
     notificationQueues: 'Email / SMS queue များ',
     queuesNote: 'Queue ထဲမှာပဲ ရှိပါတယ် — mail/SMS provider မချိတ်ရသေးလို့ ဘာမှ မပို့ရသေးပါ။',
     apiLog: 'API မှတ်တမ်း',
-    apiLogHint: 'Frontend မှတ်တမ်းသာ ဖြစ်ပါတယ် — ဒီ browser က API call တိုင်းကို ဒီမှာ သိမ်းထားပါတယ် (နောက်ဆုံး ၂၀၀)။ Password နဲ့ token တွေကို ဖျောက်ထားပါတယ်။ Server-side မှတ်တမ်း မရှိသေးပါ။',
+    apiLogHint: 'Frontend: ဒီ browser က API call တိုင်း (နောက်ဆုံး ၂၀၀)။ Server: database ထဲ သိမ်းထားတဲ့ API call တိုင်း (နောက်ဆုံး ၂၀၀၊ admin password လိုပါတယ်)။ နှစ်ခုလုံးမှာ password နဲ့ token တွေကို ဖျောက်ထားပါတယ်။',
+    frontendLog: 'Frontend', serverLog: 'Server',
+    loadServerLog: 'Server မှတ်တမ်း ဖွင့်ရန်',
+    serverLogPasswordHint: 'Server မှတ်တမ်း ကြည့်ရန် admin password ထည့်ပါ။',
+    serverLogStoredHint: 'သိမ်းထားတဲ့ admin password ကို သုံးပါမယ်။ Server မှတ်တမ်း ပြန်ဖွင့်ရန် Load ကို နှိပ်ပါ။',
+    serverLogLoaded: 'Server မှတ်တမ်း ဖွင့်ပြီးပါပြီ။',
     apiLogSearchPh: 'Action၊ status သို့မဟုတ် JSON ရှာပါ…', all: 'အားလုံး', errors: 'အမှားများ', ok: 'OK',
     copy: 'ကူးရန်', copied: 'ကူးပြီးပါပြီ', exportJson: 'JSON ထုတ်ရန်', clearLog: 'မှတ်တမ်း ရှင်းရန်',
     noApiLogs: 'ကိုက်ညီတဲ့ API call မရှိပါ။', request: 'Request', response: 'Response', entries: 'ခု',
@@ -238,6 +248,10 @@ const state = {
   ownerRestaurant: null,
   apiLog: store.get('apiLog', []),
   apiLogFilter: 'all',
+  apiLogTab: 'frontend', // 'frontend' | 'server'
+  serverApiLog: [],
+  serverApiLogLoaded: false,
+  serverApiLogMsg: '',
 };
 const t = (key) => (I18N[state.lang] && I18N[state.lang][key]) || I18N.en[key] || key;
 const money = (n) => '£' + (Number(n) || 0).toFixed(2);
@@ -865,17 +879,82 @@ function reorderOrder(order) {
   showView('cart');
 }
 
-/* ---------- API log view ---------- */
+/* ---------- API log view (Frontend / Server tabs) ---------- */
+function normalizeServerLogEntry(row) {
+  return {
+    id: row.id,
+    time: row.created_at,
+    action: row.action, method: row.method,
+    query: '',
+    status: row.status,
+    ok: row.status >= 200 && row.status < 300,
+    duration_ms: row.duration_ms,
+    ip_hash: row.ip_hash || null,
+    request: row.request_json,
+    response: row.response_json || '',
+  };
+}
+function currentApiLogEntries() {
+  return state.apiLogTab === 'server' ? state.serverApiLog : state.apiLog;
+}
 function apiLogPretty(entry) {
   let response = entry.response;
   try { response = entry.response ? JSON.parse(entry.response) : null; } catch (_) { /* truncated text */ }
-  return JSON.stringify({
+  const out = {
     time: entry.time, action: entry.action, method: entry.method,
     query: entry.query || '', status: entry.status, ok: entry.ok,
     duration_ms: entry.duration_ms,
-    [t('request')]: entry.request,
-    [t('response')]: response,
-  }, null, 2);
+  };
+  if (entry.ip_hash) out.ip_hash = entry.ip_hash;
+  out[t('request')] = entry.request;
+  out[t('response')] = response;
+  return JSON.stringify(out, null, 2);
+}
+async function loadServerApiLog() {
+  const typed = $('apiLogAdminPass').value.trim();
+  if (typed) { try { sessionStorage.setItem('le_admin_pw', typed); } catch (_) {} }
+  if (!adminPassword()) {
+    state.serverApiLogMsg = t('serverLogPasswordHint');
+    renderApiLog();
+    return;
+  }
+  try {
+    const { status, data } = await api('api_log', {
+      admin: true, qs: '&filter=' + encodeURIComponent(state.apiLogFilter),
+    });
+    if (status === 200 && Array.isArray(data.logs)) {
+      state.serverApiLog = data.logs.map(normalizeServerLogEntry);
+      state.serverApiLogLoaded = true;
+      state.serverApiLogMsg = t('serverLogLoaded');
+    } else {
+      state.serverApiLogMsg = '⛔ ' + ((data && data.error) || ('HTTP ' + status));
+    }
+  } catch (_) {
+    state.serverApiLogMsg = '⛔ ' + (state.lang === 'my' ? 'Server ကို ဆက်သွယ်လို့ မရပါ' : 'Could not reach the server');
+  }
+  renderApiLog();
+}
+async function clearServerApiLog() {
+  const typed = $('apiLogAdminPass').value.trim();
+  if (typed) { try { sessionStorage.setItem('le_admin_pw', typed); } catch (_) {} }
+  if (!adminPassword()) {
+    state.serverApiLogMsg = t('serverLogPasswordHint');
+    renderApiLog();
+    return;
+  }
+  try {
+    const { status, data } = await api('api_log_clear', { method: 'DELETE', admin: true });
+    if (status === 200) {
+      state.serverApiLog = [];
+      state.serverApiLogLoaded = true;
+      state.serverApiLogMsg = t('serverLogLoaded');
+    } else {
+      state.serverApiLogMsg = '⛔ ' + ((data && data.error) || ('HTTP ' + status));
+    }
+  } catch (_) {
+    state.serverApiLogMsg = '⛔ ' + (state.lang === 'my' ? 'Server ကို ဆက်သွယ်လို့ မရပါ' : 'Could not reach the server');
+  }
+  renderApiLog();
 }
 async function copyText(text) {
   try {
@@ -896,13 +975,21 @@ function renderApiLog() {
   const q = ($('apiLogSearch').value || '').trim().toLowerCase();
   document.querySelectorAll('.api-log-filter').forEach((btn) =>
     btn.classList.toggle('active', btn.dataset.filter === state.apiLogFilter));
-  const shown = state.apiLog.filter((entry) => {
+  document.querySelectorAll('.api-log-tab').forEach((btn) =>
+    btn.classList.toggle('active', btn.dataset.tab === state.apiLogTab));
+  $('apiLogServerRow').classList.toggle('hidden', state.apiLogTab !== 'server');
+  if (state.apiLogTab === 'server') {
+    $('apiLogServerMsg').textContent = state.serverApiLogMsg
+      || (adminPassword() ? t('serverLogStoredHint') : t('serverLogPasswordHint'));
+  }
+  const entries = currentApiLogEntries();
+  const shown = entries.filter((entry) => {
     if (state.apiLogFilter === 'errors' && entry.ok) return false;
     if (state.apiLogFilter === 'ok' && !entry.ok) return false;
     if (q && !JSON.stringify(entry).toLowerCase().includes(q)) return false;
     return true;
   });
-  $('apiLogCount').textContent = shown.length + ' / ' + state.apiLog.length + ' ' + t('entries');
+  $('apiLogCount').textContent = shown.length + ' / ' + entries.length + ' ' + t('entries');
   $('apiLogEmpty').classList.toggle('hidden', shown.length > 0);
   list.replaceChildren();
   for (const entry of shown) {
@@ -926,11 +1013,12 @@ function renderApiLog() {
   }
 }
 function exportApiLog() {
-  const blob = new Blob([JSON.stringify(state.apiLog, null, 2)], { type: 'application/json' });
+  const blob = new Blob([JSON.stringify(currentApiLogEntries(), null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = 'linn-eats-api-log.json';
+  a.download = state.apiLogTab === 'server'
+    ? 'linn-eats-server-api-log.json' : 'linn-eats-api-log.json';
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -1934,10 +2022,28 @@ function init() {
   $('apiLogOpenBtn').addEventListener('click', () => showView('apilog'));
   $('apiLogBackBtn').addEventListener('click', () => showView('more'));
   $('apiLogSearch').addEventListener('input', renderApiLog);
+  document.querySelectorAll('.api-log-tab').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      state.apiLogTab = btn.dataset.tab;
+      renderApiLog();
+      if (state.apiLogTab === 'server' && !state.serverApiLogLoaded && adminPassword()) {
+        loadServerApiLog();
+      }
+    }));
   document.querySelectorAll('.api-log-filter').forEach((btn) =>
-    btn.addEventListener('click', () => { state.apiLogFilter = btn.dataset.filter; renderApiLog(); }));
+    btn.addEventListener('click', () => {
+      state.apiLogFilter = btn.dataset.filter;
+      if (state.apiLogTab === 'server' && (state.serverApiLogLoaded || adminPassword())) {
+        loadServerApiLog();
+      } else renderApiLog();
+    }));
+  $('apiLogServerLoadBtn').addEventListener('click', loadServerApiLog);
+  $('apiLogAdminPass').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') loadServerApiLog();
+  });
   $('apiLogExportBtn').addEventListener('click', exportApiLog);
   $('apiLogClearBtn').addEventListener('click', () => {
+    if (state.apiLogTab === 'server') { clearServerApiLog(); return; }
     state.apiLog = [];
     store.set('apiLog', state.apiLog);
     renderApiLog();
