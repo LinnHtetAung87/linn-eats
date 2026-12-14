@@ -48,6 +48,8 @@
  *   DELETE ?action=admin_restaurant&id=N
  *   POST ?action=admin_menu_item {id?,restaurant_id,name,price,...} (upsert)
  *   DELETE ?action=admin_menu_item&id=N
+ *   POST ?action=retry_email_queue {limit?}      -> resend queued emails via Resend
+ *      (admin; batch capped at 50, no-op when Resend is unconfigured)
  *   GET  ?action=analytics                       -> sales by day / restaurant, totals
  *   GET  ?action=api_log[&filter=all|errors|ok]  -> latest 200 server API logs
  *   DELETE ?action=api_log_clear                 -> delete all server API logs
@@ -902,6 +904,13 @@ async function handleRequest(req, res, pre) {
             ? 'Resend configured — confirmation emails are sent; failed/unconfigured ones stay queued. SMS is queue-only.'
             : 'Queued only — no mail/SMS provider configured; nothing has been sent.',
           email_queue: emails.rows, sms_queue: sms.rows,
+        });
+      }
+      case 'retry_email_queue': {
+        if (!requireAdmin(req, res)) return;
+        const retry = await D.retryEmailQueue(db, { limit: body.limit });
+        return D.sendJson(res, 200, {
+          ...retry, configured: true, ok: true, email_configured: retry.configured,
         });
       }
       case 'api_log': {

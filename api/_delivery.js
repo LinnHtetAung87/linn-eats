@@ -6,6 +6,7 @@
    configured:false when unset so the frontend can run its bundled demo.
    Optional integrations (env-ready, keys never returned/logged):
    STRIPE_SECRET_KEY (Stripe Checkout, test mode with sk_test_ keys),
+   STRIPE_WEBHOOK_SECRET (api/stripe-webhook.js signature verification),
    RESEND_API_KEY + EMAIL_FROM (Resend confirmation email). When unset,
    payment falls back to demo/cash and email stays in email_queue. */
 
@@ -240,6 +241,8 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS points_awarded BOOLEAN NOT NULL DEFA
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_email TEXT;
 ALTER TABLE email_queue ADD COLUMN IF NOT EXISTS provider_id TEXT;
 ALTER TABLE email_queue ADD COLUMN IF NOT EXISTS sent_at TIMESTAMPTZ;
+ALTER TABLE email_queue ADD COLUMN IF NOT EXISTS attempts INT DEFAULT 0;
+ALTER TABLE email_queue ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_lat DOUBLE PRECISION;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_lng DOUBLE PRECISION;
 ALTER TABLE notifications ADD COLUMN IF NOT EXISTS user_id INT REFERENCES users(id) ON DELETE CASCADE;
@@ -560,6 +563,7 @@ function integrationsStatus(env) {
   return {
     stripeConfigured: !!stripeKey,
     stripeTestMode: stripeKey.startsWith('sk_test_'),
+    stripeWebhookConfigured: !!String(e.STRIPE_WEBHOOK_SECRET || '').trim(),
     resendConfigured: !!resendKey,
     emailFromConfigured: !!emailFrom,
     emailConfigured: !!(resendKey && emailFrom),
@@ -574,12 +578,13 @@ function safeOrigin(origin) {
 }
 function stripSecrets(text, env) {
   let out = String(text == null ? '' : text);
-  for (const k of ['STRIPE_SECRET_KEY', 'RESEND_API_KEY']) {
+  for (const k of ['STRIPE_SECRET_KEY', 'RESEND_API_KEY', 'STRIPE_WEBHOOK_SECRET']) {
     const v = String(((env || process.env)[k]) || '').trim();
     if (v) out = out.split(v).join('[redacted]');
   }
   return out.replace(/sk_(test|live)_[A-Za-z0-9]+/g, '[redacted]')
-    .replace(/re_[A-Za-z0-9_]+/g, '[redacted]');
+    .replace(/re_[A-Za-z0-9_]+/g, '[redacted]')
+    .replace(/whsec_[A-Za-z0-9]+/g, '[redacted]');
 }
 function escHtml(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g,
@@ -744,6 +749,153 @@ async function sendEmail(opts) {
     };
   }
 }
+/* Verify a Stripe webhook delivery against STRIPE_WEBHOOK_SECRET: HMAC-SHA256
+   over "<t>.<rawBody>", timing-safe compare (any v1 candidate, for secret
+   rotation), timestamp tolerance (default 300s, both directions). The raw
+   body must be the exact bytes received — never re-serialised JSON. Returns
+   {configured:false} when the secret is unset; throws 400 on any mismatch.
+   The secret is never returned or logged. */
+function verifyStripeWebhook(rawBody, signatureHeader, opts) {
+  const o = opts || {};
+  const env = o.env || process.env;
+  const secret = String(env.STRIPE_WEBHOOK_SECRET || '').trim();
+  if (!secret) {
+    return { configured: false, ok: false, note: 'Stripe webhook not configured (STRIPE_WEBHOOK_SECRET unset).' };
+  }
+  const fail = (msg) => { const e = new Error(msg); e.status = 400; throw e; };
+  let t = null;
+  const sigs = [];
+  for (const part of String(signatureHeader || '').split(',')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    const k = part.slice(0, i).trim();
+    const v = part.slice(i + 1).trim();
+    if (k === 't') t = v;
+    else if (k === 'v1' && v) sigs.push(v);
+  }
+  if (!t || !sigs.length) fail('Invalid Stripe webhook signature header');
+  const ts = Number(t);
+  if (!Number.isFinite(ts)) fail('Invalid Stripe webhook timestamp');
+  const tolerance = o.toleranceSec == null ? 300 : Number(o.toleranceSec);
+  const now = o.nowSec == null ? Math.floor(Date.now() / 1000) : Number(o.nowSec);
+  if (tolerance > 0 && Math.abs(now - ts) > tolerance) fail('Stripe webhook timestamp outside tolerance');
+  const payload = Buffer.isBuffer(rawBody)
+    ? Buffer.concat([Buffer.from(t + '.', 'utf8'), rawBody])
+    : Buffer.from(t + '.' + String(rawBody == null ? '' : rawBody), 'utf8');
+  const expected = crypto.createHmac('sha256', secret).update(payload).digest();
+  const ok = sigs.some((sig) => {
+    const given = Buffer.from(sig, 'hex');
+    return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+  });
+  if (!ok) fail('Stripe webhook signature verification failed');
+  let event;
+  try {
+    event = JSON.parse(Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody || ''));
+  } catch (_) { fail('Invalid Stripe webhook JSON'); }
+  return { configured: true, ok: true, event };
+}
+
+/* Exact request bytes for webhook signature verification (bodyParser is
+   disabled on api/stripe-webhook.js). Fails closed if a platform already
+   parsed the body into an object — re-serialising would break the HMAC. */
+async function readRawBody(req, limit) {
+  const max = limit || 1024 * 1024;
+  const tooLarge = () => { const e = new Error('Body too large'); e.status = 413; return e; };
+  if (Buffer.isBuffer(req.body)) {
+    if (req.body.length > max) throw tooLarge();
+    return req.body;
+  }
+  if (typeof req.body === 'string') {
+    const b = Buffer.from(req.body, 'utf8');
+    if (b.length > max) throw tooLarge();
+    return b;
+  }
+  if (req.body && typeof req.body === 'object' && Object.keys(req.body).length) {
+    const e = new Error('Raw body unavailable (body already parsed) — cannot verify webhook signature');
+    e.status = 400;
+    throw e;
+  }
+  if (!req || typeof req[Symbol.asyncIterator] !== 'function') {
+    const e = new Error('Raw body unavailable — cannot verify webhook signature');
+    e.status = 400;
+    throw e;
+  }
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+    total += b.length;
+    if (total > max) throw tooLarge();
+    chunks.push(b);
+  }
+  return Buffer.concat(chunks);
+}
+
+const EMAIL_RETRY_DEFAULT = 20;
+const EMAIL_RETRY_MAX = 50;
+function emailRetryLimit(v) {
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) && n > 0 ? Math.min(EMAIL_RETRY_MAX, n) : EMAIL_RETRY_DEFAULT;
+}
+
+/* Admin retry of queued emails. Claims a capped batch (queued -> 'sending',
+   stale 'sending' rows reclaimable after 10 minutes) so concurrent admins
+   cannot double-send; success -> status 'sent' + provider_id/sent_at,
+   failure -> back to the queued note. Mirrors the outcome onto
+   orders.email_status. Unconfigured Resend is a no-op: rows untouched. */
+async function retryEmailQueue(db, opts) {
+  const o = opts || {};
+  const env = o.env || process.env;
+  const limit = emailRetryLimit(o.limit);
+  if (!integrationsStatus(env).emailConfigured) {
+    return {
+      configured: false, attempted: 0, sent: 0, failed: 0, skipped: 0, limit, results: [],
+      note: 'Email not configured (RESEND_API_KEY + EMAIL_FROM unset) — queued rows left untouched.',
+    };
+  }
+  const claimed = (await db.query(
+    `UPDATE email_queue SET status = 'sending', attempts = COALESCE(attempts, 0) + 1, last_attempt_at = now()
+     WHERE id IN (SELECT id FROM email_queue
+                  WHERE status LIKE 'queued%'
+                     OR (status = 'sending' AND last_attempt_at < now() - interval '10 minutes')
+                  ORDER BY created_at ASC, id ASC LIMIT $1)
+     RETURNING *`, [limit])).rows;
+  let sent = 0;
+  let failed = 0;
+  let skipped = 0;
+  const results = [];
+  for (const row of claimed) {
+    const text = row.body || '';
+    if (!text) {
+      skipped++;
+      await db.query('UPDATE email_queue SET status = $1 WHERE id = $2',
+        ['queued — no stored body; cannot resend', row.id]);
+      results.push({ id: row.id, to: row.to_email, status: 'queued', note: 'skipped — no stored body' });
+      continue;
+    }
+    const html = '<div style="font-family:system-ui,sans-serif;line-height:1.6"><p>'
+      + escHtml(text).replace(/\n/g, '<br>') + '</p></div>';
+    const r = await sendEmail({
+      env, fetchImpl: o.fetchImpl, to: row.to_email, subject: row.subject, text, html,
+    });
+    if (r.sent) {
+      sent++;
+      await db.query(
+        `UPDATE email_queue SET status = 'sent', provider_id = $1, sent_at = now() WHERE id = $2`,
+        [r.providerId || null, row.id]);
+      if (row.order_id) {
+        await db.query("UPDATE orders SET email_status = 'sent' WHERE id = $1", [row.order_id]);
+      }
+      results.push({ id: row.id, to: row.to_email, status: 'sent', providerId: r.providerId || null });
+    } else {
+      failed++;
+      await db.query('UPDATE email_queue SET status = $1 WHERE id = $2', [r.note, row.id]);
+      results.push({ id: row.id, to: row.to_email, status: 'queued', note: r.note });
+    }
+  }
+  return { configured: true, attempted: claimed.length, sent, failed, skipped, limit, results };
+}
+
 async function sendOrderEmail(opts) {
   const o = opts || {};
   const content = orderEmailContent(o);
@@ -765,5 +917,6 @@ module.exports = {
   sendJson, readBody, queryParams, str, posInt, money,
   mapRestaurant, mapMenuItem, mapOrder,
   integrationsStatus, safeOrigin, stripSecrets, escHtml,
-  createStripeCheckout, verifyStripeSession, orderEmailContent, sendEmail, sendOrderEmail,
+  createStripeCheckout, verifyStripeSession, verifyStripeWebhook, readRawBody,
+  orderEmailContent, sendEmail, sendOrderEmail, retryEmailQueue, emailRetryLimit,
 };
