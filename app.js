@@ -50,6 +50,11 @@ const I18N = {
     usePostcode: 'Use postcode',
     notificationQueues: 'Email / SMS queues',
     queuesNote: 'Queued only — no mail/SMS provider configured yet, so nothing has been sent.',
+    apiLog: 'API Log',
+    apiLogHint: 'Frontend log only: every API call from this browser is stored here (latest 200). Passwords and tokens are redacted. There is no server-side log yet.',
+    apiLogSearchPh: 'Search action, status or JSON…', all: 'All', errors: 'Errors', ok: 'OK',
+    copy: 'Copy', copied: 'Copied', exportJson: 'Export JSON', clearLog: 'Clear log',
+    noApiLogs: 'No API calls match.', request: 'Request', response: 'Response', entries: 'entries',
   },
   my: {
     heroTitle: 'ဗိုက်ဆာနေလား? အစားအစာ အိမ်အရောက် မြန်မြန်ပို့ပေးမယ်။',
@@ -95,6 +100,11 @@ const I18N = {
     usePostcode: 'Postcode သုံးရန်',
     notificationQueues: 'Email / SMS queue များ',
     queuesNote: 'Queue ထဲမှာပဲ ရှိပါတယ် — mail/SMS provider မချိတ်ရသေးလို့ ဘာမှ မပို့ရသေးပါ။',
+    apiLog: 'API မှတ်တမ်း',
+    apiLogHint: 'Frontend မှတ်တမ်းသာ ဖြစ်ပါတယ် — ဒီ browser က API call တိုင်းကို ဒီမှာ သိမ်းထားပါတယ် (နောက်ဆုံး ၂၀၀)။ Password နဲ့ token တွေကို ဖျောက်ထားပါတယ်။ Server-side မှတ်တမ်း မရှိသေးပါ။',
+    apiLogSearchPh: 'Action၊ status သို့မဟုတ် JSON ရှာပါ…', all: 'အားလုံး', errors: 'အမှားများ', ok: 'OK',
+    copy: 'ကူးရန်', copied: 'ကူးပြီးပါပြီ', exportJson: 'JSON ထုတ်ရန်', clearLog: 'မှတ်တမ်း ရှင်းရန်',
+    noApiLogs: 'ကိုက်ညီတဲ့ API call မရှိပါ။', request: 'Request', response: 'Response', entries: 'ခု',
   },
 };
 
@@ -226,6 +236,8 @@ const state = {
   token: store.get('token', ''),
   customerLoc: store.get('customerLoc', { lat: 51.5074, lng: -0.1278 }),
   ownerRestaurant: null,
+  apiLog: store.get('apiLog', []),
+  apiLogFilter: 'all',
 };
 const t = (key) => (I18N[state.lang] && I18N[state.lang][key]) || I18N.en[key] || key;
 const money = (n) => '£' + (Number(n) || 0).toFixed(2);
@@ -249,19 +261,72 @@ function toast(msg) {
 function adminPassword() {
   try { return sessionStorage.getItem('le_admin_pw') || ''; } catch (_) { return ''; }
 }
+/* ---------- API JSON log (frontend only, this browser) ---------- */
+const API_LOG_LIMIT = 200;
+const API_LOG_TEXT_LIMIT = 4096;
+function redactForLog(value, key) {
+  if (key && /pass(word)?|token|secret|authorization|api[_-]?key|card|cvv|cvc/i.test(key)) return '[redacted]';
+  if (Array.isArray(value)) return value.map((v) => redactForLog(v, ''));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = redactForLog(v, k);
+    return out;
+  }
+  return value;
+}
+function truncateLogText(text) {
+  const str = String(text == null ? '' : text);
+  return str.length > API_LOG_TEXT_LIMIT
+    ? str.slice(0, API_LOG_TEXT_LIMIT) + '…[truncated]'
+    : str;
+}
+function logApiCall(entry) {
+  state.apiLog.unshift(entry);
+  state.apiLog = state.apiLog.slice(0, API_LOG_LIMIT);
+  store.set('apiLog', state.apiLog);
+  const view = $('view-apilog');
+  if (view && !view.classList.contains('hidden')) renderApiLog();
+}
 async function api(action, options) {
   const opts = options || {};
+  const method = opts.method || 'GET';
+  const started = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  const entry = {
+    id: 'log' + Date.now() + Math.random().toString(36).slice(2, 7),
+    time: new Date().toISOString(),
+    action, method,
+    query: opts.qs || '',
+    status: 0, ok: false, duration_ms: 0,
+    request: opts.body ? redactForLog(opts.body, '') : null,
+    response: '',
+  };
   const headers = { 'Content-Type': 'application/json' };
   if (opts.admin) headers['x-admin-password'] = adminPassword();
   if (state.token && opts.auth !== false) headers.Authorization = 'Bearer ' + state.token;
-  const res = await fetch('/api/delivery?action=' + encodeURIComponent(action) + (opts.qs || ''), {
-    method: opts.method || 'GET',
-    headers,
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
-  });
-  let data = {};
-  try { data = await res.json(); } catch (_) {}
-  return { status: res.status, data };
+  try {
+    const res = await fetch('/api/delivery?action=' + encodeURIComponent(action) + (opts.qs || ''), {
+      method,
+      headers,
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+    });
+    const text = await res.text();
+    let data = {};
+    let parsed = true;
+    try { data = text ? JSON.parse(text) : {}; } catch (_) { parsed = false; }
+    entry.status = res.status;
+    entry.ok = res.status >= 200 && res.status < 300;
+    entry.response = truncateLogText(!text ? '' : (parsed ? JSON.stringify(redactForLog(data, '')) : text));
+    return { status: res.status, data };
+  } catch (err) {
+    entry.status = 0;
+    entry.ok = false;
+    entry.response = truncateLogText(JSON.stringify({ error: String((err && err.message) || err) }));
+    throw err;
+  } finally {
+    const ended = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    entry.duration_ms = Math.max(0, Math.round(ended - started));
+    logApiCall(entry);
+  }
 }
 
 /* ---------- language / theme ---------- */
@@ -279,10 +344,10 @@ function applyTheme() {
 }
 
 /* ---------- navigation ---------- */
-const VIEWS = ['home', 'restaurant', 'cart', 'orders', 'more', 'admin', 'rider', 'account', 'owner'];
+const VIEWS = ['home', 'restaurant', 'cart', 'orders', 'more', 'admin', 'rider', 'account', 'owner', 'apilog'];
 function showView(name) {
   VIEWS.forEach((v) => $('view-' + v).classList.toggle('hidden', v !== name));
-  const navFor = { home: 'navHome', restaurant: 'navHome', cart: 'navCart', orders: 'navOrders', more: 'navMore', admin: 'navMore', rider: 'navMore', account: 'navMore', owner: 'navMore' };
+  const navFor = { home: 'navHome', restaurant: 'navHome', cart: 'navCart', orders: 'navOrders', more: 'navMore', admin: 'navMore', rider: 'navMore', account: 'navMore', owner: 'navMore', apilog: 'navMore' };
   ['navHome', 'navCart', 'navOrders', 'navMore'].forEach((id) =>
     $(id).classList.toggle('active', navFor[name] === id));
   window.scrollTo({ top: 0 });
@@ -291,6 +356,7 @@ function showView(name) {
   if (name === 'more') renderMore();
   if (name === 'account') renderAccount();
   if (name === 'owner') renderOwner();
+  if (name === 'apilog') renderApiLog();
 }
 
 /* ---------- notifications / loyalty ---------- */
@@ -797,6 +863,78 @@ function reorderOrder(order) {
   renderCartBadge();
   toast('🛒 ' + (state.lang === 'my' ? 'ခြင်းထဲ ထည့်ပြီးပါပြီ' : 'Added to cart'));
   showView('cart');
+}
+
+/* ---------- API log view ---------- */
+function apiLogPretty(entry) {
+  let response = entry.response;
+  try { response = entry.response ? JSON.parse(entry.response) : null; } catch (_) { /* truncated text */ }
+  return JSON.stringify({
+    time: entry.time, action: entry.action, method: entry.method,
+    query: entry.query || '', status: entry.status, ok: entry.ok,
+    duration_ms: entry.duration_ms,
+    [t('request')]: entry.request,
+    [t('response')]: response,
+  }, null, 2);
+}
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (_) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch (_) {}
+    ta.remove();
+  }
+  toast('📋 ' + t('copied'));
+}
+function renderApiLog() {
+  const list = $('apiLogList');
+  if (!list) return;
+  const q = ($('apiLogSearch').value || '').trim().toLowerCase();
+  document.querySelectorAll('.api-log-filter').forEach((btn) =>
+    btn.classList.toggle('active', btn.dataset.filter === state.apiLogFilter));
+  const shown = state.apiLog.filter((entry) => {
+    if (state.apiLogFilter === 'errors' && entry.ok) return false;
+    if (state.apiLogFilter === 'ok' && !entry.ok) return false;
+    if (q && !JSON.stringify(entry).toLowerCase().includes(q)) return false;
+    return true;
+  });
+  $('apiLogCount').textContent = shown.length + ' / ' + state.apiLog.length + ' ' + t('entries');
+  $('apiLogEmpty').classList.toggle('hidden', shown.length > 0);
+  list.replaceChildren();
+  for (const entry of shown) {
+    const row = el('div', 'api-log-row');
+    const head = el('button', 'api-log-head');
+    head.type = 'button';
+    const chip = el('span', 'api-log-status ' + (entry.ok ? 'ok' : 'error'), String(entry.status || 'ERR'));
+    const title = el('strong', '', entry.method + ' ' + entry.action);
+    const meta = el('span', 'muted api-log-meta',
+      new Date(entry.time).toLocaleString() + ' · ' + entry.duration_ms + ' ms');
+    head.append(chip, title, meta);
+    const body = el('div', 'api-log-body hidden');
+    const pre = el('pre', 'api-log-json', apiLogPretty(entry));
+    const copyBtn = el('button', 'pill-btn', '📋 ' + t('copy'));
+    copyBtn.type = 'button';
+    copyBtn.addEventListener('click', () => copyText(apiLogPretty(entry)));
+    body.append(pre, copyBtn);
+    head.addEventListener('click', () => body.classList.toggle('hidden'));
+    row.append(head, body);
+    list.appendChild(row);
+  }
+}
+function exportApiLog() {
+  const blob = new Blob([JSON.stringify(state.apiLog, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'linn-eats-api-log.json';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /* ---------- more: favourites + notifications ---------- */
@@ -1713,7 +1851,7 @@ function init() {
   applyTheme();
   $('langBtn').addEventListener('click', () => {
     state.lang = state.lang === 'my' ? 'en' : 'my';
-    applyLanguage(); populateCuisines(); renderHome(); renderCart(); renderHistory(); renderMore();
+    applyLanguage(); populateCuisines(); renderHome(); renderCart(); renderHistory(); renderMore(); renderApiLog();
     if (state.currentRestaurantId) { renderRestaurantHead(); renderMenu(); }
   });
   $('darkBtn').addEventListener('click', () => { state.dark = !state.dark; applyTheme(); });
@@ -1793,6 +1931,17 @@ function init() {
   $('ownerOpenBtn').addEventListener('click', () => showView('owner'));
   $('accountBackBtn').addEventListener('click', () => showView('more'));
   $('ownerBackBtn').addEventListener('click', () => showView('more'));
+  $('apiLogOpenBtn').addEventListener('click', () => showView('apilog'));
+  $('apiLogBackBtn').addEventListener('click', () => showView('more'));
+  $('apiLogSearch').addEventListener('input', renderApiLog);
+  document.querySelectorAll('.api-log-filter').forEach((btn) =>
+    btn.addEventListener('click', () => { state.apiLogFilter = btn.dataset.filter; renderApiLog(); }));
+  $('apiLogExportBtn').addEventListener('click', exportApiLog);
+  $('apiLogClearBtn').addEventListener('click', () => {
+    state.apiLog = [];
+    store.set('apiLog', state.apiLog);
+    renderApiLog();
+  });
   $('showLoginBtn').addEventListener('click', () => {
     $('loginForm').classList.remove('hidden'); $('registerForm').classList.add('hidden');
   });

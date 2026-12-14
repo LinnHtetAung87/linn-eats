@@ -247,3 +247,21 @@ html[data-theme="dark"] .map-roads { stroke: #3c4a38; }
 .queue-status { font-size: .85em; opacity: .85; }
 #accountBtn { white-space: nowrap; }
 @media (max-width: 640px) { .leaflet-map { height: 220px; } #accountBtn span { display: none; } }
+
+/* API JSON log */
+.api-log-row { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; }
+.api-log-head {
+  width: 100%; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  background: none; border: 0; color: var(--text); text-align: left; padding: 12px 14px;
+}
+.api-log-status { border-radius: 999px; padding: 2px 10px; font-size: .8rem; font-weight: 800; background: var(--surface-2); }
+.api-log-status.ok { color: var(--ok); }
+.api-log-status.error { color: var(--danger); }
+.api-log-meta { margin-left: auto; font-size: .82rem; }
+.api-log-body { padding: 0 14px 14px; display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
+.api-log-json {
+  width: 100%; max-height: 360px; overflow: auto; margin: 0; padding: 12px;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px;
+  font-size: .8rem; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.api-log-filter.active { background: var(--grad); color: #fff; border-color: transparent; }

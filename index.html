@@ -215,6 +215,7 @@
         <button id="riderOpenBtn" class="pill-btn" type="button">🛵 <span data-i18n="riderView">Rider view</span></button>
         <button id="accountOpenBtn" class="pill-btn" type="button">👤 <span data-i18n="account">Account</span></button>
         <button id="ownerOpenBtn" class="pill-btn" type="button">🏪 <span data-i18n="ownerPanel">Restaurant owner</span></button>
+        <button id="apiLogOpenBtn" class="pill-btn" type="button">📜 <span data-i18n="apiLog">API Log</span></button>
       </div>
     </div>
 
@@ -421,6 +422,26 @@
       </form>
       <div class="card stack"><h3 data-i18n="allMenuItems">All menu items</h3><div id="ownerMenuList" class="stack"></div></div>
     </div>
+  </section>
+
+  <!-- ============ API LOG ============ -->
+  <section id="view-apilog" class="view hidden">
+    <button id="apiLogBackBtn" class="ghost-btn" type="button">← <span data-i18n="back">Back</span></button>
+    <h2 class="section-title">📜 <span data-i18n="apiLog">API Log</span></h2>
+    <div class="card stack">
+      <p class="muted" data-i18n="apiLogHint">Frontend log only: every API call from this browser is stored here (latest 200). Passwords and tokens are redacted. There is no server-side log yet.</p>
+      <input id="apiLogSearch" type="search" data-i18n-ph="apiLogSearchPh" placeholder="Search action, status or JSON…">
+      <div class="row-gap">
+        <button class="pill-btn api-log-filter active" type="button" data-filter="all" data-i18n="all">All</button>
+        <button class="pill-btn api-log-filter" type="button" data-filter="errors" data-i18n="errors">Errors</button>
+        <button class="pill-btn api-log-filter" type="button" data-filter="ok" data-i18n="ok">OK</button>
+        <button id="apiLogExportBtn" class="pill-btn" type="button">⬇️ <span data-i18n="exportJson">Export JSON</span></button>
+        <button id="apiLogClearBtn" class="pill-btn" type="button">🗑️ <span data-i18n="clearLog">Clear log</span></button>
+      </div>
+      <p id="apiLogCount" class="muted"></p>
+    </div>
+    <div id="apiLogList" class="stack"></div>
+    <p id="apiLogEmpty" class="empty hidden" data-i18n="noApiLogs">No API calls match.</p>
   </section>
 
 </main>
