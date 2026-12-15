@@ -7,6 +7,8 @@
  *   GET  ?action=menu&restaurant_id=N            -> menu items for one restaurant
  *   GET  ?action=promos                          -> active promo codes
  *   GET  ?action=popular[&limit=N]               -> best-selling dishes
+ *   POST ?action=meal_plan {budgetGBP,people,vegOnly,cuisine} -> demo combos within budget (seed menu when DB unset)
+ *   POST ?action=eta_estimate {distanceKm,itemCount,peak}     -> demo prep+travel ETA breakdown
  *   POST ?action=cancel_order {id,phone}         -> customer cancel (placed
  *      only, phone must match; Stripe-paid orders are refused — no refund
  *      is faked, contact the restaurant)
@@ -62,6 +64,7 @@
  *   GET  ?action=analytics                       -> sales by day / restaurant, totals
  *   GET  ?action=api_log[&filter=all|errors|ok]  -> latest 200 server API logs
  *   DELETE ?action=api_log_clear                 -> delete all server API logs
+ *   GET  ?action=export_orders_csv               -> admin CSV (no customer PII)
  *
  * Every action (except api_log / api_log_clear themselves) is written to
  * the api_logs table by the wrapper below: action, method, status,
@@ -301,6 +304,14 @@ async function handleRequest(req, res, pre) {
       email_provider_configured: integ.emailConfigured,
       sms_provider_configured: false,
     });
+  }
+  /* Round-2 free features that also work on the bundled seed menu. */
+  if (action === 'eta_estimate') {
+    return D.sendJson(res, 200, { configured: D.isConfigured(), eta: D.etaEstimate({ ...Object.fromEntries(q), ...body }) });
+  }
+  if (action === 'meal_plan' && !D.isConfigured()) {
+    return D.sendJson(res, 200, { configured: false, demo: true,
+      mealPlan: D.mealPlan(D.seedRestaurantsWithMenu(), { ...Object.fromEntries(q), ...body }) });
   }
   if (!D.isConfigured()) {
     return D.sendJson(res, 503, {
@@ -811,6 +822,18 @@ async function handleRequest(req, res, pre) {
                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`, vals);
         if (!rows.length) return D.sendJson(res, 404, { error: 'menu item not found' });
         return D.sendJson(res, id ? 200 : 201, { configured: true, menu_item: D.mapMenuItem(rows[0]) });
+      }
+      case 'meal_plan': {
+        const rests = await fetchRestaurantsWithMenu(db);
+        return D.sendJson(res, 200, { configured: true,
+          mealPlan: D.mealPlan(rests, { ...Object.fromEntries(q), ...body }) });
+      }
+      case 'export_orders_csv': {
+        if (!requireAdmin(req, res)) return;
+        const orders = await fetchOrders(db, null);
+        return D.sendJson(res, 200, { configured: true, demo: true,
+          filename: 'linn-eats-orders.csv', rows: orders.length, csv: D.ordersCsv(orders),
+          note: 'Admin export. Customer name/phone/address/email are excluded.' });
       }
       case 'analytics': {
         if (!requireAdmin(req, res)) return;

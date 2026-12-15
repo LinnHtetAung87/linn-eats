@@ -974,6 +974,70 @@ async function sendOrderEmail(opts) {
 }
 
 
+/* ===== Round-2 free features: meal planner, ETA estimate, CSV export =====
+   Pure/seed-or-DB-menu logic only — no external/paid API calls. */
+function seedRestaurantsWithMenu(){
+  return SEED_RESTAURANTS.map((r,i)=>({...r,id:i+1,is_open:true,
+    menu:(SEED_MENUS[i]||[]).map((m,j)=>({id:(i+1)*100+j+1,name:m[0],description:m[1],
+      price:m[2],category:m[3],emoji:m[4],is_veg:!!m[5],available:true}))}));
+}
+/* Combo per restaurant within budget: one main per person (cheapest mains
+   first) + best extra that still fits. Items come from DB menus when the
+   caller has them, else the bundled seed menu (labelled demo). */
+function mealPlan(restaurants,opts){
+  opts=opts||{};
+  const budget=Math.max(5,Math.min(500,Number(opts.budgetGBP)||30));
+  const people=Math.max(1,Math.min(12,parseInt(opts.people,10)||2));
+  const vegOnly=!!opts.vegOnly;
+  const cuisine=String(opts.cuisine||'').trim().toLowerCase();
+  const plans=[];
+  for(const r of (restaurants||[])){
+    if(cuisine&&String(r.cuisine||'').toLowerCase()!==cuisine)continue;
+    const menu=(r.menu||[]).filter(m=>m.available!==false&&(!vegOnly||m.is_veg));
+    const mains=menu.filter(m=>!['Drinks','Desserts','Sides','Starters'].includes(m.category))
+      .sort((a,b)=>Number(a.price)-Number(b.price));
+    const extras=menu.filter(m=>['Drinks','Desserts','Sides','Starters'].includes(m.category))
+      .sort((a,b)=>Number(b.price)-Number(a.price));
+    if(!mains.length)continue;
+    const items=[];let total=0;
+    for(let i=0;i<people;i++){const m=mains[i%mains.length];
+      items.push({name:m.name,category:m.category,price:Number(m.price),is_veg:!!m.is_veg});total+=Number(m.price);}
+    const fee=Number(r.delivery_fee)||0;
+    if(total+fee>budget)continue;
+    const extra=extras.find(m=>total+Number(m.price)+fee<=budget);
+    if(extra){items.push({name:extra.name,category:extra.category,price:Number(extra.price),is_veg:!!extra.is_veg});total+=Number(extra.price);}
+    plans.push({restaurant_id:r.id,restaurant:r.name,cuisine:r.cuisine,rating:Number(r.rating)||null,
+      delivery_mins:r.delivery_mins,delivery_fee:fee,items,
+      subtotal:round2(total),total_with_delivery:round2(total+fee),
+      per_person:round2((total+fee)/people),within_budget:true});
+  }
+  plans.sort((a,b)=>(b.rating||0)-(a.rating||0)||a.total_with_delivery-b.total_with_delivery);
+  return {budgetGBP:budget,people,vegOnly,cuisine:cuisine||null,plans:plans.slice(0,6),
+    demo:true,note:'DEMO meal planner over current menus — prices/fees as listed; no order is placed.'};
+}
+function etaEstimate(opts){
+  opts=opts||{};
+  const distanceKm=Math.max(0.2,Math.min(30,Number(opts.distanceKm)||3));
+  const itemCount=Math.max(1,Math.min(40,parseInt(opts.itemCount,10)||2));
+  const peak=!!opts.peak;
+  const prepMins=Math.round(8+itemCount*2+(peak?8:0));
+  const travelMins=Math.round(distanceKm*4+(peak?6:2)); // ~15km/h rider + handover
+  const totalMins=prepMins+travelMins;
+  return {distanceKm,itemCount,peak,prepMins,travelMins,totalMins,
+    windowMins:[Math.max(5,totalMins-5),totalMins+10],demo:true,
+    note:'DEMO ETA estimate (prep + rider travel). Real times vary with kitchen/rider load and traffic.'};
+}
+function csvCell(v){const s=String(v??'');return /[",\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s;}
+/* Admin CSV of orders WITHOUT customer name/phone/address/email. */
+function ordersCsv(orders){
+  const head=['id','created_at','status','restaurant','payment_method','payment_status','subtotal_gbp','discount_gbp','delivery_fee_gbp','total_gbp','promo_code','distance_km','tip_gbp'];
+  const lines=[head.join(',')];
+  for(const o of (orders||[]))lines.push([o.id,o.created_at?new Date(o.created_at).toISOString():'',o.status,
+    o.restaurant_name||'',o.payment_method||'',o.payment_status||'',Number(o.subtotal)||0,Number(o.discount)||0,
+    Number(o.delivery_fee)||0,Number(o.total)||0,o.promo_code||'',Number(o.distance_km)||0,Number(o.tip)||0].map(csvCell).join(','));
+  return lines.join('\n')+'\n';
+}
+
 module.exports = {
   SEED_RESTAURANTS, SEED_MENUS, SEED_PROMOS, ORDER_STATUSES, TRANSITIONS,
   CANNED_REPLIES, isConfigured, getPool, ensureSchema,
@@ -987,4 +1051,5 @@ module.exports = {
   integrationsStatus, safeOrigin, stripSecrets, escHtml,
   createStripeCheckout, verifyStripeSession, verifyStripeWebhook, readRawBody,
   orderEmailContent, sendEmail, sendOrderEmail, retryEmailQueue, emailRetryLimit,
+  seedRestaurantsWithMenu, mealPlan, etaEstimate, ordersCsv,
 };

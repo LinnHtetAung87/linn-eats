@@ -79,6 +79,11 @@ const I18N = {
     promoCrud: 'Promo codes', savePromo: 'Save promo', promoPercent: '% off',
     promoFreeDel: 'Free delivery', promoActive: 'Active', allergensPh: 'Allergens e.g. gluten, milk, egg',
     caloriesPh: 'Calories (kcal)', sold: 'sold',
+    mealPlanner: 'Meal planner (demo)', mealPlannerHint: 'Combos within your budget from current menus. Demo estimate — no order is placed.',
+    budget: 'Budget £', people: 'People', vegOnlyShort: 'Veg only', planMeals: 'Plan meals',
+    etaTitle: 'Delivery ETA estimate (demo)', distanceKm: 'Distance km', items: 'Items', peakTime: 'Peak time', estimate: 'Estimate',
+    exportCsv: 'Export orders CSV (admin, no customer details)', noMealPlan: 'No combo fits that budget — try a bigger budget.',
+    perPerson: 'per person', inclDelivery: 'incl. delivery', prep: 'prep', travel: 'travel',
   },
   my: {
     heroTitle: 'ဗိုက်ဆာနေလား? အစားအစာ အိမ်အရောက် မြန်မြန်ပို့ပေးမယ်။',
@@ -153,6 +158,11 @@ const I18N = {
     promoCrud: 'ပရိုမိုကုဒ်များ', savePromo: 'ပရိုမို သိမ်းရန်', promoPercent: '% လျှော့',
     promoFreeDel: 'ပို့ခ အခမဲ့', promoActive: 'အသုံးပြုနိုင်', allergensPh: 'ဓာတ်မတည့်ပစ္စည်း ဥပမာ gluten, milk, egg',
     caloriesPh: 'ကယ်လိုရီ (kcal)', sold: 'ရောင်းပြီး',
+    mealPlanner: 'အစားအစာ စီစဉ်မှု (demo)', mealPlannerHint: 'လက်ရှိ မီနူးများမှ ဘတ်ဂျက်အတွင်း combo များ။ Demo ခန့်မှန်းချက် — မှာယူမှု မလုပ်ပါ။',
+    budget: 'ဘတ်ဂျက် £', people: 'လူဦးရေ', vegOnlyShort: 'သက်သတ်လွတ်သာ', planMeals: 'စီစဉ်ရန်',
+    etaTitle: 'ပို့ဆောင်ချိန် ခန့်မှန်းချက် (demo)', distanceKm: 'အကွာအဝေး km', items: 'ပစ္စည်းများ', peakTime: 'အလုပ်များချိန်', estimate: 'ခန့်မှန်းရန်',
+    exportCsv: 'Orders CSV ထုတ်ရန် (admin, ဝယ်သူအချက်အလက် မပါ)', noMealPlan: 'ထိုဘတ်ဂျက်နှင့် ကိုက်ညီသော combo မရှိပါ — ဘတ်ဂျက် တိုးကြည့်ပါ။',
+    perPerson: 'တစ်ဦးလျှင်', inclDelivery: 'ပို့ခအပါ', prep: 'ပြင်ဆင်', travel: 'ခရီး',
   },
 };
 
@@ -2489,6 +2499,45 @@ function init() {
     const lat = Number($('coLat').value); const lng = Number($('coLng').value);
     if (Number.isFinite(lat) && Number.isFinite(lng)) setCustomerLoc(lat, lng, true);
   }));
+  /* Round-2: meal planner + ETA estimate + admin CSV export (demo, free) */
+  const mpBtn = $('mpBtn');
+  if (mpBtn) mpBtn.addEventListener('click', async () => {
+    const box = $('mpResult'); box.replaceChildren(el('p', 'muted', '…'));
+    try {
+      const { status, data } = await api('meal_plan', { method: 'POST', body: {
+        budgetGBP: Number($('mpBudget').value) || 30,
+        people: Number($('mpPeople').value) || 2, vegOnly: $('mpVeg').checked } });
+      const plans = (data.mealPlan && data.mealPlan.plans) || [];
+      if (status !== 200 || !plans.length) { box.replaceChildren(el('p', 'muted', t('noMealPlan'))); return; }
+      box.replaceChildren(...plans.map((pl) => {
+        const card = el('div', 'card stack');
+        card.append(el('strong', '', pl.restaurant + ' · £' + Number(pl.total_with_delivery).toFixed(2)
+          + ' ' + t('inclDelivery') + ' (£' + Number(pl.per_person).toFixed(2) + ' ' + t('perPerson') + ')'));
+        card.append(el('p', 'muted', pl.items.map((i) => i.name + ' £' + Number(i.price).toFixed(2)).join(' + ')));
+        return card;
+      }));
+    } catch (_) { box.replaceChildren(el('p', 'muted', t('noMealPlan'))); }
+  });
+  const etaBtn = $('etaBtn');
+  if (etaBtn) etaBtn.addEventListener('click', async () => {
+    try {
+      const { data } = await api('eta_estimate', { method: 'POST', body: {
+        distanceKm: Number($('etaKm').value) || 3,
+        itemCount: Number($('etaItems').value) || 2, peak: $('etaPeak').checked } });
+      const e = data.eta || {};
+      $('etaResult').textContent = '🛵 ' + e.windowMins[0] + '–' + e.windowMins[1] + ' min ('
+        + t('prep') + ' ' + e.prepMins + ' + ' + t('travel') + ' ' + e.travelMins + ') · demo';
+    } catch (_) { $('etaResult').textContent = '⛔'; }
+  });
+  const csvBtn = $('exportCsvBtn');
+  if (csvBtn) csvBtn.addEventListener('click', async () => {
+    const { status, data } = await api('export_orders_csv', { admin: true });
+    if (status !== 200 || !data.csv) { toast('⛔ ' + (data.error || 'Export failed — unlock admin first')); return; }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([data.csv], { type: 'text/csv' }));
+    a.download = data.filename || 'linn-eats-orders.csv'; a.click();
+    URL.revokeObjectURL(a.href); toast('⬇️ CSV ' + (data.rows || 0));
+  });
   loadData();
 }
 document.addEventListener('DOMContentLoaded', init);

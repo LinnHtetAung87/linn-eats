@@ -12,7 +12,10 @@
  *   get_promos            (public)  active promo codes
  *   upsert_promo          (password) create/update a promo code
  *   get_popular_dishes    (public)  best-selling dishes from order history
- * 10 tools total.
+ *   get_meal_plan         (public)  demo combos within budget (DB or seed menu)
+ *   get_eta_estimate      (public)  demo prep+travel ETA breakdown
+ *   export_orders_csv     (password) admin CSV, no customer PII
+ * 13 tools total.
  * Password = x-admin-password header vs ADMIN_PASSWORD env; fails closed
  * (error -32001) when unset or wrong. Unknown method/tool -> -32601,
  * bad params -> -32602, DB not configured -> -32002. */
@@ -99,12 +102,30 @@ const TOOLS = [
     },
   },
   {
+    name: 'get_meal_plan',
+    description: 'DEMO meal planner: combo per restaurant within budgetGBP for people (optional vegOnly, cuisine), from current DB menus or the bundled seed menu when no DB. No order is placed, no external API call.',
+    inputSchema: { type: 'object', properties: {
+      budgetGBP: { type: 'number' }, people: { type: 'integer' },
+      vegOnly: { type: 'boolean' }, cuisine: { type: 'string' } } },
+  },
+  {
+    name: 'get_eta_estimate',
+    description: 'DEMO delivery ETA estimate: prep + rider travel breakdown for distanceKm, itemCount and peak flag. Estimate only.',
+    inputSchema: { type: 'object', properties: {
+      distanceKm: { type: 'number' }, itemCount: { type: 'integer' }, peak: { type: 'boolean' } } },
+  },
+  {
+    name: 'export_orders_csv',
+    description: 'Export recent orders as CSV (admin, requires x-admin-password). Customer name/phone/address/email are excluded.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
     name: 'get_integrations',
     description: 'Stripe (test checkout) and Resend (email) integration status as configured booleans only — never keys or secrets.',
     inputSchema: { type: 'object', properties: {} },
   },
 ];
-const PASSWORD_TOOLS = new Set(['get_orders', 'get_analytics', 'update_order_status', 'upsert_promo']);
+const PASSWORD_TOOLS = new Set(['get_orders', 'get_analytics', 'update_order_status', 'upsert_promo', 'export_orders_csv']);
 
 function rpcResult(res, id, result) {
   D.sendJson(res, 200, { jsonrpc: '2.0', id, result });
@@ -132,6 +153,11 @@ async function callTool(req, res, id, name, args) {
       app: 'linn-eats', configured: D.isConfigured(),
       integrations: D.integrationsStatus(),
     });
+  }
+  if (name === 'get_eta_estimate') return toolText(res, id, { eta: D.etaEstimate(args) });
+  if (name === 'get_meal_plan' && !D.isConfigured()) {
+    return toolText(res, id, { demo: true, configured: false,
+      mealPlan: D.mealPlan(D.seedRestaurantsWithMenu(), args) });
   }
   if (!D.isConfigured()) {
     return rpcError(res, id, -32002, 'DATABASE_URL is not set (configured:false)');
@@ -190,6 +216,13 @@ async function callTool(req, res, id, name, args) {
          RETURNING *`,
         [promo.code, promo.kind, promo.value, promo.description, promo.active]);
       return toolText(res, id, { promo: D.mapPromo(rows[0]) });
+    }
+    case 'get_meal_plan':
+      return toolText(res, id, { mealPlan: D.mealPlan(await api.fetchRestaurantsWithMenu(db), args) });
+    case 'export_orders_csv': {
+      const orders = await api.fetchOrders(db, null);
+      return toolText(res, id, { filename: 'linn-eats-orders.csv', rows: orders.length,
+        csv: D.ordersCsv(orders), note: 'Customer name/phone/address/email excluded.' });
     }
     case 'get_popular_dishes':
       return toolText(res, id, { dishes: await D.popularDishes(db, args.limit) });
