@@ -9,7 +9,10 @@
  *   get_analytics         (password) sales by day/restaurant + totals
  *   update_order_status   (password) {id, status, rider_name?}
  *   get_integrations      (public)  Stripe/Resend configured booleans (no keys)
- * 7 tools total.
+ *   get_promos            (public)  active promo codes
+ *   upsert_promo          (password) create/update a promo code
+ *   get_popular_dishes    (public)  best-selling dishes from order history
+ * 10 tools total.
  * Password = x-admin-password header vs ADMIN_PASSWORD env; fails closed
  * (error -32001) when unset or wrong. Unknown method/tool -> -32601,
  * bad params -> -32602, DB not configured -> -32002. */
@@ -68,12 +71,40 @@ const TOOLS = [
     },
   },
   {
+    name: 'get_promos',
+    description: 'List active Linn Eats promo codes (percent off or free delivery).',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'upsert_promo',
+    description: 'Create or update a promo code (admin, requires x-admin-password). kind=percent needs value 1-90; kind=free_delivery ignores value. active=false disables the code.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        code: { type: 'string' },
+        kind: { type: 'string', enum: ['percent', 'free_delivery'] },
+        value: { type: 'number' },
+        description: { type: 'string' },
+        active: { type: 'boolean' },
+      },
+      required: ['code'],
+    },
+  },
+  {
+    name: 'get_popular_dishes',
+    description: 'Best-selling dishes by quantity sold (cancelled/pending orders excluded), with restaurant, price, allergens and calories where set.',
+    inputSchema: {
+      type: 'object',
+      properties: { limit: { type: 'integer', description: 'Max dishes (1-50, default 10)' } },
+    },
+  },
+  {
     name: 'get_integrations',
     description: 'Stripe (test checkout) and Resend (email) integration status as configured booleans only — never keys or secrets.',
     inputSchema: { type: 'object', properties: {} },
   },
 ];
-const PASSWORD_TOOLS = new Set(['get_orders', 'get_analytics', 'update_order_status']);
+const PASSWORD_TOOLS = new Set(['get_orders', 'get_analytics', 'update_order_status', 'upsert_promo']);
 
 function rpcResult(res, id, result) {
   D.sendJson(res, 200, { jsonrpc: '2.0', id, result });
@@ -144,6 +175,24 @@ async function callTool(req, res, id, name, args) {
       if (result.error) return rpcError(res, id, -32602, result.error);
       return toolText(res, id, { order: result.order });
     }
+    case 'get_promos': {
+      const { rows } = await db.query(
+        'SELECT * FROM promos WHERE active ORDER BY code');
+      return toolText(res, id, { promos: rows.map(D.mapPromo) });
+    }
+    case 'upsert_promo': {
+      const { promo, error } = D.validatePromo(args);
+      if (error) return rpcError(res, id, -32602, error);
+      const { rows } = await db.query(
+        `INSERT INTO promos (code, kind, value, description, active)
+         VALUES ($1,$2,$3,$4,$5)
+         ON CONFLICT (code) DO UPDATE SET kind=$2, value=$3, description=$4, active=$5
+         RETURNING *`,
+        [promo.code, promo.kind, promo.value, promo.description, promo.active]);
+      return toolText(res, id, { promo: D.mapPromo(rows[0]) });
+    }
+    case 'get_popular_dishes':
+      return toolText(res, id, { dishes: await D.popularDishes(db, args.limit) });
     default:
       return rpcError(res, id, -32601, `unknown tool: ${name}`);
   }

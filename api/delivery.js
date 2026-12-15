@@ -6,6 +6,12 @@
  *   GET  ?action=restaurants                     -> restaurants, each with menu[]
  *   GET  ?action=menu&restaurant_id=N            -> menu items for one restaurant
  *   GET  ?action=promos                          -> active promo codes
+ *   GET  ?action=popular[&limit=N]               -> best-selling dishes
+ *   POST ?action=cancel_order {id,phone}         -> customer cancel (placed
+ *      only, phone must match; Stripe-paid orders are refused — no refund
+ *      is faked, contact the restaurant)
+ *   POST ?action=tip_order {id,phone,amount}     -> demo rider tip recorded
+ *      on a delivered order (no real money moves)
  *   POST ?action=order                           -> place order (prices re-checked in DB).
  *      payment_method: 'cash' | 'card' (demo) | 'stripe'. Stripe only when
  *      STRIPE_SECRET_KEY is set: order is created pending_payment and the
@@ -48,6 +54,9 @@
  *   DELETE ?action=admin_restaurant&id=N
  *   POST ?action=admin_menu_item {id?,restaurant_id,name,price,...} (upsert)
  *   DELETE ?action=admin_menu_item&id=N
+ *   GET  ?action=admin_promos                    -> all promos incl. inactive
+ *   POST ?action=admin_promo {code,kind,value,description,active} (upsert)
+ *   DELETE ?action=admin_promo&code=X
  *   POST ?action=retry_email_queue {limit?}      -> resend queued emails via Resend
  *      (admin; batch capped at 50, no-op when Resend is unconfigured)
  *   GET  ?action=analytics                       -> sales by day / restaurant, totals
@@ -789,16 +798,17 @@ async function handleRequest(req, res, pre) {
           rid, name, D.str(body.description, 300), price,
           D.str(body.category, 60) || 'Mains', D.str(body.emoji, 8) || '🍽️',
           !!body.is_veg, body.available !== false,
+          D.cleanAllergens(body.allergens), D.cleanCalories(body.calories),
         ];
         const id = D.posInt(body.id);
         const { rows } = id
           ? await db.query(
               `UPDATE menu_items SET restaurant_id=$1, name=$2, description=$3, price=$4,
-                 category=$5, emoji=$6, is_veg=$7, available=$8 WHERE id=$9 RETURNING *`,
+                 category=$5, emoji=$6, is_veg=$7, available=$8, allergens=$9, calories=$10 WHERE id=$11 RETURNING *`,
               [...vals, id])
           : await db.query(
-              `INSERT INTO menu_items (restaurant_id, name, description, price, category, emoji, is_veg, available)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`, vals);
+              `INSERT INTO menu_items (restaurant_id, name, description, price, category, emoji, is_veg, available, allergens, calories)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`, vals);
         if (!rows.length) return D.sendJson(res, 404, { error: 'menu item not found' });
         return D.sendJson(res, id ? 200 : 201, { configured: true, menu_item: D.mapMenuItem(rows[0]) });
       }
@@ -875,16 +885,17 @@ async function handleRequest(req, res, pre) {
           owner.restaurant_id, name, D.str(body.description, 300), price,
           D.str(body.category, 60) || 'Mains', D.str(body.emoji, 8) || '🍽️',
           !!body.is_veg, body.available !== false,
+          D.cleanAllergens(body.allergens), D.cleanCalories(body.calories),
         ];
         const id = D.posInt(body.id);
         const { rows } = id
           ? await db.query(
               `UPDATE menu_items SET restaurant_id=$1, name=$2, description=$3, price=$4,
-                 category=$5, emoji=$6, is_veg=$7, available=$8
-               WHERE id=$9 AND restaurant_id=$1 RETURNING *`, [...vals, id])
+                 category=$5, emoji=$6, is_veg=$7, available=$8, allergens=$9, calories=$10
+               WHERE id=$11 AND restaurant_id=$1 RETURNING *`, [...vals, id])
           : await db.query(
-              `INSERT INTO menu_items (restaurant_id, name, description, price, category, emoji, is_veg, available)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`, vals);
+              `INSERT INTO menu_items (restaurant_id, name, description, price, category, emoji, is_veg, available, allergens, calories)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`, vals);
         if (!rows.length) return D.sendJson(res, 404, { error: 'menu item not found for your restaurant' });
         return D.sendJson(res, id ? 200 : 201, { configured: true, menu_item: D.mapMenuItem(rows[0]) });
       }
@@ -940,6 +951,83 @@ async function handleRequest(req, res, pre) {
         const del = await db.query('DELETE FROM api_logs');
         return D.sendJson(res, 200, {
           configured: true, ok: true, deleted: del.rowCount == null ? null : del.rowCount,
+        });
+      }
+      case 'popular': {
+        return D.sendJson(res, 200, {
+          configured: true, dishes: await D.popularDishes(db, q.get('limit')),
+        });
+      }
+      case 'admin_promos': {
+        if (!requireAdmin(req, res)) return;
+        const { rows } = await db.query('SELECT * FROM promos ORDER BY code');
+        return D.sendJson(res, 200, { configured: true, promos: rows.map(D.mapPromo) });
+      }
+      case 'admin_promo': {
+        if (!requireAdmin(req, res)) return;
+        if (method === 'DELETE') {
+          const code = D.str(q.get('code') || '', 30).toUpperCase();
+          if (!code) return D.sendJson(res, 400, { error: 'code required' });
+          const del = await db.query('DELETE FROM promos WHERE code = $1 RETURNING code', [code]);
+          if (!del.rows.length) return D.sendJson(res, 404, { error: 'promo not found' });
+          return D.sendJson(res, 200, { configured: true, ok: true, deleted: code });
+        }
+        const { promo, error } = D.validatePromo(body);
+        if (error) return D.sendJson(res, 400, { error });
+        const { rows } = await db.query(
+          `INSERT INTO promos (code, kind, value, description, active)
+           VALUES ($1,$2,$3,$4,$5)
+           ON CONFLICT (code) DO UPDATE SET kind=$2, value=$3, description=$4, active=$5
+           RETURNING *`,
+          [promo.code, promo.kind, promo.value, promo.description, promo.active]);
+        return D.sendJson(res, 200, { configured: true, promo: D.mapPromo(rows[0]) });
+      }
+      case 'cancel_order': {
+        const id = D.posInt(body.id);
+        const phone = String(body.phone || '').replace(/\D/g, '');
+        if (!id || !phone) return D.sendJson(res, 400, { error: 'id and phone required' });
+        const { rows } = await db.query('SELECT * FROM orders WHERE id = $1', [id]);
+        if (!rows.length) return D.sendJson(res, 404, { error: 'order not found' });
+        const order = rows[0];
+        if (String(order.phone || '').replace(/\D/g, '') !== phone) {
+          return D.sendJson(res, 403, { error: 'phone does not match this order' });
+        }
+        if (order.status !== 'placed') {
+          return D.sendJson(res, 409, {
+            error: `order is ${order.status}; only a just-placed order can be cancelled here — chat with the restaurant`,
+          });
+        }
+        if (order.payment_status === 'paid') {
+          return D.sendJson(res, 409, {
+            error: 'this order was paid via Stripe test checkout; no refund is processed here — contact the restaurant',
+          });
+        }
+        const result = await updateOrderStatus(db, id, 'cancelled', null);
+        if (result.error) return D.sendJson(res, result.code || 400, { error: result.error });
+        return D.sendJson(res, 200, {
+          configured: true, cancelled: true, order: result.order,
+          note: 'Order cancelled. Demo/cash payment — no real money was taken or refunded.',
+        });
+      }
+      case 'tip_order': {
+        const id = D.posInt(body.id);
+        const phone = String(body.phone || '').replace(/\D/g, '');
+        const amount = D.money(body.amount);
+        if (!id || !phone || amount === null || amount < 0.5 || amount > 50) {
+          return D.sendJson(res, 400, { error: 'id, phone and tip amount £0.50–£50 required' });
+        }
+        const { rows } = await db.query('SELECT * FROM orders WHERE id = $1', [id]);
+        if (!rows.length) return D.sendJson(res, 404, { error: 'order not found' });
+        if (String(rows[0].phone || '').replace(/\D/g, '') !== phone) {
+          return D.sendJson(res, 403, { error: 'phone does not match this order' });
+        }
+        if (rows[0].status !== 'delivered') {
+          return D.sendJson(res, 409, { error: 'you can tip the rider after delivery' });
+        }
+        await db.query('UPDATE orders SET tip = $1, updated_at = now() WHERE id = $2', [amount, id]);
+        return D.sendJson(res, 200, {
+          configured: true, order: await fetchOrder(db, id),
+          note: 'Demo tip recorded — no real money moves.',
         });
       }
       default:

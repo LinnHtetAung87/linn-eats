@@ -73,6 +73,12 @@ const I18N = {
     payCancelled: 'payment cancelled', payFailed: 'payment failed',
     emailSent: 'confirmation sent', emailQueued: 'confirmation queued',
     emailNone: 'no email', queuesNoteOn: 'Resend is configured — confirmation emails are sent for real (rows marked sent). SMS is still queue-only.',
+    popular: 'Popular dishes', popularHint: 'Best sellers from real orders — tap to open the restaurant.',
+    allergens: 'Allergens', calories: 'kcal', cancelOrder: 'Cancel order',
+    tipRider: 'Tip rider (demo)', tipHint: 'Demo tip only — no real money moves.',
+    promoCrud: 'Promo codes', savePromo: 'Save promo', promoPercent: '% off',
+    promoFreeDel: 'Free delivery', promoActive: 'Active', allergensPh: 'Allergens e.g. gluten, milk, egg',
+    caloriesPh: 'Calories (kcal)', sold: 'sold',
   },
   my: {
     heroTitle: 'ဗိုက်ဆာနေလား? အစားအစာ အိမ်အရောက် မြန်မြန်ပို့ပေးမယ်။',
@@ -141,6 +147,12 @@ const I18N = {
     payCancelled: 'ငွေပေးချေမှု ပယ်ဖျက်', payFailed: 'ငွေပေးချေမှု မအောင်မြင်',
     emailSent: 'အတည်ပြု email ပို့ပြီး', emailQueued: 'အတည်ပြု email queue ထဲမှာ',
     emailNone: 'email မရှိ', queuesNoteOn: 'Resend ချိတ်ထားပါတယ် — အတည်ပြု email တွေ တကယ် ပို့ပါတယ် (sent လို့ ပြထားတဲ့ row များ)။ SMS ကတော့ queue ပဲ ရှိသေးပါတယ်။',
+    popular: 'လူကြိုက်များသော ဟင်းလျာများ', popularHint: 'တကယ့် မှာယူမှုများမှ အရောင်းရဆုံးများ — ဆိုင်ဖွင့်ရန် နှိပ်ပါ။',
+    allergens: 'ဓာတ်မတည့်ပစ္စည်းများ', calories: 'kcal', cancelOrder: 'မှာယူမှု ပယ်ဖျက်ရန်',
+    tipRider: 'ပို့သူကို tip ပေးရန် (ဒီမို)', tipHint: 'ဒီမို tip သာ — တကယ့်ငွေ မရွေ့ပါ။',
+    promoCrud: 'ပရိုမိုကုဒ်များ', savePromo: 'ပရိုမို သိမ်းရန်', promoPercent: '% လျှော့',
+    promoFreeDel: 'ပို့ခ အခမဲ့', promoActive: 'အသုံးပြုနိုင်', allergensPh: 'ဓာတ်မတည့်ပစ္စည်း ဥပမာ gluten, milk, egg',
+    caloriesPh: 'ကယ်လိုရီ (kcal)', sold: 'ရောင်းပြီး',
   },
 };
 
@@ -280,6 +292,8 @@ const state = {
   serverApiLogLoaded: false,
   serverApiLogMsg: '',
   integrations: { stripeConfigured: false, stripeTestMode: false, emailConfigured: false },
+  popular: [],
+  adminPromos: [],
 };
 const t = (key) => (I18N[state.lang] && I18N[state.lang][key]) || I18N.en[key] || key;
 const money = (n) => '£' + (Number(n) || 0).toFixed(2);
@@ -552,6 +566,10 @@ function renderMenu() {
       const info = el('div', 'menu-info');
       const title = el('h4', '', item.name + (item.is_veg ? ' 🌱' : ''));
       info.append(title, el('p', '', item.description || ''));
+      const metaBits = [];
+      if (item.calories !== null && item.calories !== undefined && item.calories !== '') metaBits.push('🔥 ' + item.calories + ' ' + t('calories'));
+      if (item.allergens) metaBits.push('⚠️ ' + t('allergens') + ': ' + item.allergens);
+      if (metaBits.length) info.appendChild(el('p', 'muted', metaBits.join(' · ')));
       row.appendChild(info);
       row.appendChild(el('span', 'price', money(item.price)));
       if (item.available === false || r.is_open === false) {
@@ -843,6 +861,10 @@ function renderTracking() {
   $('trackPayment').textContent = paymentLabel(order);
   $('simulateBtn').classList.toggle('hidden',
     !(order.local && !['delivered', 'cancelled'].includes(order.status)));
+  $('cancelOrderBtn').classList.toggle('hidden', order.status !== 'placed');
+  $('tipRow').classList.toggle('hidden', order.status !== 'delivered');
+  $('tipMsg').textContent = order.tip > 0
+    ? '🛵 ' + money(order.tip) + ' (demo)' : '';
   state.mapProgress = STATUS_PROGRESS[order.status] ?? state.mapProgress;
   renderRealMap(order);
   animateMap();
@@ -1604,6 +1626,8 @@ function renderOwnerMenu() {
     const edit = el('button', 'pill-btn', '✏️ Edit'); edit.type = 'button';
     edit.addEventListener('click', () => {
       $('omId').value = m.id; $('omName').value = m.name; $('omDesc').value = m.description || '';
+      $('omAllergens').value = m.allergens || '';
+      $('omCalories').value = (m.calories === null || m.calories === undefined) ? '' : m.calories;
       $('omPrice').value = m.price; $('omCategory').value = m.category || '';
       $('omEmoji').value = m.emoji || ''; $('omVeg').checked = !!m.is_veg;
       $('omAvailable').checked = m.available !== false;
@@ -1654,10 +1678,11 @@ async function adminUnlock() {
 }
 async function refreshAdmin() {
   if (!state.configured) { renderAdminAll(state.orders); return; }
-  const [ordersRes, analyticsRes, queuesRes] = await Promise.all([
+  const [ordersRes, analyticsRes, queuesRes, promosRes] = await Promise.all([
     api('orders', { admin: true }), api('analytics', { admin: true }),
-    api('admin_queues', { admin: true }),
+    api('admin_queues', { admin: true }), api('admin_promos', { admin: true }),
   ]);
+  if (promosRes.status === 200) { state.adminPromos = promosRes.data.promos || []; renderAdminPromos(); }
   if (ordersRes.status === 200) renderAdminOrders(ordersRes.data.orders);
   if (analyticsRes.status === 200) renderAnalytics(analyticsRes.data.analytics);
   if (queuesRes.status === 200) renderAdminQueues(queuesRes.data);
@@ -1687,6 +1712,123 @@ function renderAdminAll(localOrders) {
   renderAnalytics(localAnalytics(localOrders));
   renderAdminOrders(localOrders);
   renderAdminCatalogue();
+  renderAdminPromos();
+}
+function renderAdminPromos() {
+  const wrap = $('adminPromoList');
+  if (!wrap) return;
+  wrap.replaceChildren();
+  const list = state.configured ? state.adminPromos
+    : Object.entries(PROMOS).map(([code, p]) => ({ code, ...p, active: true }));
+  if (!list.length) { wrap.appendChild(el('p', 'empty', '—')); return; }
+  for (const promo of list) {
+    const row = el('div', 'admin-row row-between');
+    row.appendChild(el('span', '', '🎟️ ' + promo.code + ' — '
+      + (promo.kind === 'percent' ? promo.value + '% ' + t('promoPercent') : t('promoFreeDel'))
+      + (promo.description ? ' · ' + promo.description : '')
+      + (promo.active === false ? ' · ⏸️' : '')));
+    const actions = el('span', 'row-gap');
+    const edit = el('button', 'pill-btn', '✏️ Edit'); edit.type = 'button';
+    edit.addEventListener('click', () => {
+      $('apCode').value = promo.code; $('apKind').value = promo.kind;
+      $('apValue').value = promo.value || 0; $('apDesc').value = promo.description || '';
+      $('apActive').checked = promo.active !== false;
+      $('promoForm').scrollIntoView({ behavior: 'smooth' });
+    });
+    const del = el('button', 'pill-btn', '🗑️'); del.type = 'button';
+    del.addEventListener('click', async () => {
+      if (!window.confirm('Delete promo ' + promo.code + '?')) return;
+      if (state.configured) {
+        const { status, data } = await api('admin_promo',
+          { method: 'DELETE', admin: true, qs: '&code=' + encodeURIComponent(promo.code) });
+        if (status >= 300) { toast('⛔ ' + (data.error || 'Delete failed')); return; }
+        state.adminPromos = state.adminPromos.filter((x) => x.code !== promo.code);
+      }
+      delete PROMOS[promo.code];
+      toast('🗑️ ' + promo.code);
+      renderAdminPromos(); renderCart();
+    });
+    actions.append(edit, del);
+    row.appendChild(actions);
+    wrap.appendChild(row);
+  }
+}
+async function savePromo(ev) {
+  ev.preventDefault();
+  const payload = {
+    code: $('apCode').value.trim().toUpperCase(), kind: $('apKind').value,
+    value: Number($('apValue').value) || 0, description: $('apDesc').value.trim(),
+    active: $('apActive').checked,
+  };
+  if (state.configured) {
+    const { status, data } = await api('admin_promo', { method: 'POST', admin: true, body: payload });
+    if (status >= 300) { $('promoAdminMsg').textContent = '⛔ ' + (data.error || 'Save failed'); return; }
+    const saved = data.promo;
+    state.adminPromos = [saved, ...state.adminPromos.filter((x) => x.code !== saved.code)]
+      .sort((a, b) => a.code.localeCompare(b.code));
+    if (saved.active) PROMOS[saved.code] = saved; else delete PROMOS[saved.code];
+  } else {
+    if (!/^[A-Z0-9][A-Z0-9_-]{1,29}$/.test(payload.code)) {
+      $('promoAdminMsg').textContent = '⛔ Code must be 2-30 letters/numbers'; return;
+    }
+    if (payload.kind === 'percent' && !(payload.value > 0 && payload.value <= 90)) {
+      $('promoAdminMsg').textContent = '⛔ Percent must be 1-90'; return;
+    }
+    PROMOS[payload.code] = { kind: payload.kind, value: payload.value,
+      description: payload.description || (payload.kind === 'percent'
+        ? payload.value + '% off your order' : 'Free delivery') };
+    $('promoAdminMsg').textContent = '🧪 ' + demoNote();
+  }
+  toast('🎟️ ' + payload.code);
+  renderAdminPromos(); renderCart();
+}
+/* Popular dishes + server promo codes (so admin-created codes work at
+   checkout, not just the two bundled ones). */
+async function loadPopularAndPromos() {
+  if (state.configured) {
+    try {
+      const [popRes, promoRes] = await Promise.all([api('popular'), api('promos')]);
+      if (popRes.status === 200) state.popular = popRes.data.dishes || [];
+      if (promoRes.status === 200) {
+        for (const p of promoRes.data.promos || []) PROMOS[p.code] = p;
+      }
+    } catch (_) { /* keep bundled promos */ }
+  } else {
+    const sold = new Map();
+    for (const o of state.orders) {
+      if (['cancelled', 'pending_payment'].includes(o.status)) continue;
+      for (const i of o.items || []) {
+        const cur = sold.get(i.name) || { name: i.name, price: i.price, sold: 0,
+          restaurant_id: o.restaurant_id, restaurant_name: o.restaurant_name, emoji: i.emoji || '🍽️' };
+        cur.sold += i.qty; sold.set(i.name, cur);
+      }
+    }
+    state.popular = [...sold.values()].sort((a, b) => b.sold - a.sold).slice(0, 10);
+  }
+  renderPopular();
+}
+function renderPopular() {
+  const wrap = $('popularList');
+  if (!wrap) return;
+  wrap.replaceChildren();
+  if (!state.popular.length) {
+    wrap.appendChild(el('p', 'empty', state.lang === 'my'
+      ? 'မှာယူမှုများ ရှိလာရင် ဒီမှာ ပြပါမယ်။' : 'Best sellers will appear here once orders come in.'));
+    return;
+  }
+  for (const d of state.popular) {
+    const row = el('button', 'order-row row-between', '');
+    row.type = 'button';
+    const left = el('span', '', (d.emoji || '🍽️') + ' ' + d.name
+      + (d.is_veg ? ' 🌱' : '') + ' — ' + (d.restaurant_name || '')
+      + (d.allergens ? ' · ⚠️ ' + d.allergens : '')
+      + (d.calories ? ' · 🔥 ' + d.calories + ' ' + t('calories') : ''));
+    row.append(left, el('strong', '', money(d.price) + ' · ' + d.sold + ' ' + t('sold')));
+    row.addEventListener('click', () => {
+      if (d.restaurant_id && restaurantById(d.restaurant_id)) openRestaurant(d.restaurant_id);
+    });
+    wrap.appendChild(row);
+  }
 }
 function localAnalytics(orders) {
   const live = orders.filter((o) => o.status !== 'cancelled');
@@ -1848,6 +1990,8 @@ function fillMenuForm(r, m) {
   $('amPrice').value = m.price; $('amCategory').value = m.category || '';
   $('amEmoji').value = m.emoji || ''; $('amVeg').checked = !!m.is_veg;
   $('amAvailable').checked = m.available !== false;
+  $('amAllergens').value = m.allergens || '';
+  $('amCalories').value = (m.calories === null || m.calories === undefined) ? '' : m.calories;
   $('menuForm').scrollIntoView({ behavior: 'smooth' });
 }
 async function reloadRestaurants() {
@@ -1857,6 +2001,7 @@ async function reloadRestaurants() {
   }
   populateCuisines();
   renderHome();
+  loadPopularAndPromos();
   if (state.adminUnlocked) renderAdminCatalogue();
 }
 async function saveRestaurant(ev) {
@@ -1905,6 +2050,8 @@ async function saveMenuItem(ev) {
     price: Number($('amPrice').value), category: $('amCategory').value.trim() || 'Mains',
     emoji: $('amEmoji').value.trim() || '🍽️', is_veg: $('amVeg').checked,
     available: $('amAvailable').checked,
+    allergens: $('amAllergens').value.trim(),
+    calories: $('amCalories').value === '' ? null : Number($('amCalories').value),
   };
   if (!payload.name || !(payload.price >= 0)) return;
   if (state.configured) {
@@ -2084,7 +2231,7 @@ function init() {
   applyTheme();
   $('langBtn').addEventListener('click', () => {
     state.lang = state.lang === 'my' ? 'en' : 'my';
-    applyLanguage(); populateCuisines(); renderHome(); renderCart(); renderHistory(); renderMore(); renderApiLog(); renderStripeNote(); renderTracking();
+    applyLanguage(); populateCuisines(); renderHome(); renderPopular(); renderCart(); renderHistory(); renderMore(); renderApiLog(); renderStripeNote(); renderTracking();
     if (state.currentRestaurantId) { renderRestaurantHead(); renderMenu(); }
   });
   $('darkBtn').addEventListener('click', () => { state.dark = !state.dark; applyTheme(); });
@@ -2143,6 +2290,39 @@ function init() {
     $('scheduleWrap').classList.toggle('hidden', !$('scheduleToggle').checked));
   $('checkoutForm').addEventListener('submit', placeOrder);
   $('simulateBtn').addEventListener('click', advanceLocalOrder);
+  $('cancelOrderBtn').addEventListener('click', async () => {
+    const order = trackingOrder();
+    if (!order) return;
+    if (!window.confirm(t('cancelOrder') + ' #' + order.id + '?')) return;
+    if (order.local || !state.configured) { setOrderStatusLocal(order, 'cancelled'); return; }
+    const { status, data } = await api('cancel_order',
+      { method: 'POST', body: { id: order.id, phone: order.phone } });
+    if (status === 200 && data.order) {
+      Object.assign(order, data.order);
+      store.set('orders', state.orders);
+      notify('Order #' + order.id, STATUS_LABELS.cancelled);
+      toast('✕ ' + t('cancelOrder') + ' #' + order.id);
+      renderTracking(); renderHistory();
+    } else toast('⛔ ' + ((data && data.error) || 'Cancel failed'));
+  });
+  document.querySelectorAll('.tip-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const order = trackingOrder();
+      if (!order) return;
+      const amount = Number(btn.dataset.tip);
+      if (order.local || !state.configured) {
+        order.tip = amount; store.set('orders', state.orders);
+        toast('🛵 ' + money(amount) + ' (demo)'); renderTracking(); return;
+      }
+      const { status, data } = await api('tip_order',
+        { method: 'POST', body: { id: order.id, phone: order.phone, amount } });
+      if (status === 200 && data.order) {
+        Object.assign(order, data.order);
+        store.set('orders', state.orders);
+        toast('🛵 ' + money(amount) + ' (demo)'); renderTracking();
+      } else toast('⛔ ' + ((data && data.error) || 'Tip failed'));
+    });
+  });
   $('trackChatBtn').addEventListener('click', () => {
     const order = trackingOrder();
     if (order) openChat({ orderId: order.id, restaurantId: order.restaurant_id, title: 'Rider · #' + order.id });
@@ -2156,6 +2336,7 @@ function init() {
   $('restForm').addEventListener('submit', saveRestaurant);
   $('arResetBtn').addEventListener('click', () => { $('restForm').reset(); $('arId').value = ''; $('arOpen').checked = true; });
   $('menuForm').addEventListener('submit', saveMenuItem);
+  $('promoForm').addEventListener('submit', savePromo);
   $('amResetBtn').addEventListener('click', () => { $('menuForm').reset(); $('amId').value = ''; $('amAvailable').checked = true; });
   $('riderRefreshBtn').addEventListener('click', loadRiderOrders);
   $('chatCloseBtn').addEventListener('click', closeChat);
@@ -2283,6 +2464,8 @@ function init() {
       price: Number($('omPrice').value), category: $('omCategory').value.trim() || 'Mains',
       emoji: $('omEmoji').value.trim() || '🍽️', is_veg: $('omVeg').checked,
       available: $('omAvailable').checked,
+      allergens: $('omAllergens').value.trim(),
+      calories: $('omCalories').value === '' ? null : Number($('omCalories').value),
     };
     const { status, data } = await api('owner_menu_item', { method: 'POST', body: payload });
     if (status >= 300) { toast('⛔ ' + (data.error || 'Save failed')); return; }

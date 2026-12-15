@@ -52,6 +52,10 @@
       <label class="check"><input id="favOnlyToggle" type="checkbox"> <span data-i18n="favOnly">Favourites only</span></label>
     </div>
 
+    <h2 class="section-title">🔥 <span data-i18n="popular">Popular dishes</span></h2>
+    <p class="muted" data-i18n="popularHint">Best sellers from real orders — tap to open the restaurant.</p>
+    <div id="popularList" class="stack"></div>
+
     <h2 class="section-title" data-i18n="restaurants">Restaurants near you</h2>
     <div id="restaurantGrid" class="grid"></div>
     <p id="homeEmpty" class="empty hidden" data-i18n="noResults">No restaurants match your search.</p>
@@ -199,7 +203,16 @@
       <div class="row-gap">
         <button id="trackChatBtn" class="pill-btn" type="button">💬 <span data-i18n="chatRider">Chat with rider</span></button>
         <button id="simulateBtn" class="pill-btn hidden" type="button" data-i18n="simulate">Simulate next step ▶</button>
+        <button id="cancelOrderBtn" class="pill-btn hidden" type="button">✕ <span data-i18n="cancelOrder">Cancel order</span></button>
       </div>
+      <div id="tipRow" class="row-gap hidden">
+        <span>🛵 <span data-i18n="tipRider">Tip rider (demo)</span></span>
+        <button class="pill-btn tip-btn" type="button" data-tip="1">£1</button>
+        <button class="pill-btn tip-btn" type="button" data-tip="2">£2</button>
+        <button class="pill-btn tip-btn" type="button" data-tip="5">£5</button>
+        <span id="tipMsg" class="muted"></span>
+      </div>
+      <p class="muted" data-i18n="tipHint">Demo tip only — no real money moves.</p>
     </div>
     <p id="noTracking" class="empty" data-i18n="noActiveOrder">No active order yet.</p>
 
@@ -269,6 +282,23 @@
         <div id="adminSmsQueue" class="stack"></div>
       </div>
 
+      <form id="promoForm" class="card stack">
+        <h3>🎟️ <span data-i18n="promoCrud">Promo codes</span></h3>
+        <div class="row-gap">
+          <input id="apCode" type="text" maxlength="30" required placeholder="STUDENT15">
+          <select id="apKind">
+            <option value="percent" data-i18n="promoPercent">% off</option>
+            <option value="free_delivery" data-i18n="promoFreeDel">Free delivery</option>
+          </select>
+          <input id="apValue" type="number" min="0" max="90" step="1" value="15" aria-label="Percent">
+        </div>
+        <input id="apDesc" type="text" maxlength="120" data-i18n-ph="description" placeholder="Description">
+        <label class="check"><input id="apActive" type="checkbox" checked> <span data-i18n="promoActive">Active</span></label>
+        <button class="primary-btn" type="submit" data-i18n="savePromo">Save promo</button>
+        <p id="promoAdminMsg" class="muted"></p>
+        <div id="adminPromoList" class="stack"></div>
+      </form>
+
       <form id="restForm" class="card stack">
         <h3 data-i18n="restaurantCrud">Add / edit restaurant</h3>
         <input id="arId" type="hidden">
@@ -305,6 +335,10 @@
         </div>
         <label class="check"><input id="amVeg" type="checkbox"> 🌱 <span data-i18n="vegetarian">Vegetarian</span></label>
         <label class="check"><input id="amAvailable" type="checkbox" checked> <span data-i18n="available">Available</span></label>
+        <div class="row-gap">
+          <input id="amAllergens" type="text" maxlength="120" data-i18n-ph="allergensPh" placeholder="Allergens e.g. gluten, milk, egg">
+          <input id="amCalories" type="number" min="0" max="5000" step="1" data-i18n-ph="caloriesPh" placeholder="Calories (kcal)">
+        </div>
         <div class="row-gap">
           <button id="amSaveBtn" class="primary-btn" type="submit" data-i18n="saveItem">Save item</button>
           <button id="amResetBtn" class="ghost-btn" type="button" data-i18n="clearForm">Clear form</button>
@@ -419,6 +453,10 @@
         </div>
         <label class="check"><input id="omVeg" type="checkbox"> 🌱 <span data-i18n="vegetarian">Vegetarian</span></label>
         <label class="check"><input id="omAvailable" type="checkbox" checked> <span data-i18n="available">Available</span></label>
+        <div class="row-gap">
+          <input id="omAllergens" type="text" maxlength="120" data-i18n-ph="allergensPh" placeholder="Allergens e.g. gluten, milk, egg">
+          <input id="omCalories" type="number" min="0" max="5000" step="1" data-i18n-ph="caloriesPh" placeholder="Calories (kcal)">
+        </div>
         <div class="row-gap">
           <button class="primary-btn" type="submit" data-i18n="saveItem">Save item</button>
           <button id="omResetBtn" class="ghost-btn" type="button" data-i18n="clearForm">Clear form</button>

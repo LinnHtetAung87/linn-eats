@@ -262,7 +262,10 @@ CREATE TABLE IF NOT EXISTS api_logs (
   request_json JSONB,
   response_json TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_api_logs_created ON api_logs(created_at DESC);`;
+CREATE INDEX IF NOT EXISTS idx_api_logs_created ON api_logs(created_at DESC);
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS allergens TEXT NOT NULL DEFAULT '';
+ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS calories INT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS tip NUMERIC(8,2) NOT NULL DEFAULT 0;`;
 
 let schemaReady = null;
 /* Create tables + seed restaurants/menu/promos when empty. Memoised per
@@ -517,7 +520,70 @@ function mapMenuItem(m) {
     id: m.id, restaurant_id: m.restaurant_id, name: m.name,
     description: m.description, price: Number(m.price), category: m.category,
     emoji: m.emoji, is_veg: !!m.is_veg, available: m.available !== false,
+    allergens: m.allergens || '',
+    calories: m.calories === null || m.calories === undefined ? null : Number(m.calories),
   };
+}
+/* Allergens: comma list from a fixed vocabulary, anything else dropped. */
+const ALLERGENS = ['gluten', 'milk', 'egg', 'peanuts', 'tree nuts', 'soy',
+  'fish', 'shellfish', 'sesame', 'mustard', 'celery', 'sulphites'];
+function cleanAllergens(v) {
+  const list = Array.isArray(v) ? v : String(v || '').split(',');
+  return [...new Set(list.map((a) => String(a).trim().toLowerCase())
+    .filter((a) => ALLERGENS.includes(a)))].join(', ');
+}
+function cleanCalories(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Math.round(Number(v));
+  return Number.isFinite(n) && n >= 0 && n <= 5000 ? n : null;
+}
+function mapPromo(p) {
+  return { code: p.code, kind: p.kind, value: Number(p.value),
+    description: p.description || '', active: p.active !== false };
+}
+/* Validate an admin promo upsert. Returns {promo} or {error}. */
+function validatePromo(body) {
+  const b = body || {};
+  const code = str(b.code, 30).toUpperCase().replace(/\s+/g, '');
+  if (!/^[A-Z0-9][A-Z0-9_-]{1,29}$/.test(code)) {
+    return { error: 'code must be 2-30 letters/numbers (e.g. STUDENT15)' };
+  }
+  const kind = b.kind === 'free_delivery' ? 'free_delivery' : 'percent';
+  let value = 0;
+  if (kind === 'percent') {
+    value = Number(b.value);
+    if (!Number.isFinite(value) || value <= 0 || value > 90) {
+      return { error: 'percent value must be 1-90' };
+    }
+    value = round2(value);
+  }
+  return { promo: { code, kind, value,
+    description: str(b.description, 120)
+      || (kind === 'percent' ? value + '% off your order' : 'Free delivery'),
+    active: b.active !== false } };
+}
+/* Best-selling dishes from real order_items (cancelled/pending excluded). */
+async function popularDishes(db, limit) {
+  const n = Math.min(50, Math.max(1, parseInt(limit, 10) || 10));
+  const { rows } = await db.query(
+    `SELECT oi.menu_item_id, oi.name, MAX(oi.price)::float AS price,
+            SUM(oi.qty)::int AS sold, COUNT(DISTINCT oi.order_id)::int AS orders,
+            r.id AS restaurant_id, r.name AS restaurant_name,
+            m.emoji, m.allergens, m.calories, m.is_veg, m.available
+     FROM order_items oi
+     JOIN orders o ON o.id = oi.order_id
+     LEFT JOIN restaurants r ON r.id = o.restaurant_id
+     LEFT JOIN menu_items m ON m.id = oi.menu_item_id
+     WHERE o.status NOT IN ('cancelled', 'pending_payment')
+     GROUP BY oi.menu_item_id, oi.name, r.id, r.name, m.emoji, m.allergens,
+              m.calories, m.is_veg, m.available
+     ORDER BY sold DESC, orders DESC LIMIT $1`, [n]);
+  return rows.map((r) => ({ menu_item_id: r.menu_item_id, name: r.name,
+    price: Number(r.price), sold: r.sold, orders: r.orders,
+    restaurant_id: r.restaurant_id, restaurant_name: r.restaurant_name,
+    emoji: r.emoji || '🍽️', allergens: r.allergens || '',
+    calories: r.calories === null || r.calories === undefined ? null : Number(r.calories),
+    is_veg: !!r.is_veg, available: r.available !== false }));
 }
 function mapOrder(o, items) {
   return {
@@ -533,6 +599,7 @@ function mapOrder(o, items) {
     delivery_fee: Number(o.delivery_fee), total: Number(o.total),
     promo_code: o.promo_code, distance_km: Number(o.distance_km),
     loyalty_points: o.loyalty_points, rider_name: o.rider_name,
+    tip: Number(o.tip) || 0,
     user_id: o.user_id || null,
     customer_lat: o.customer_lat === null || o.customer_lat === undefined ? null : Number(o.customer_lat),
     customer_lng: o.customer_lng === null || o.customer_lng === undefined ? null : Number(o.customer_lng),
@@ -916,6 +983,7 @@ module.exports = {
   deliveryFeeFor, applyPromo, round2,
   sendJson, readBody, queryParams, str, posInt, money,
   mapRestaurant, mapMenuItem, mapOrder,
+  ALLERGENS, cleanAllergens, cleanCalories, mapPromo, validatePromo, popularDishes,
   integrationsStatus, safeOrigin, stripSecrets, escHtml,
   createStripeCheckout, verifyStripeSession, verifyStripeWebhook, readRawBody,
   orderEmailContent, sendEmail, sendOrderEmail, retryEmailQueue, emailRetryLimit,
