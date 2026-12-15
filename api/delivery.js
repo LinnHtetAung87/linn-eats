@@ -9,6 +9,9 @@
  *   GET  ?action=popular[&limit=N]               -> best-selling dishes
  *   POST ?action=meal_plan {budgetGBP,people,vegOnly,cuisine} -> demo combos within budget (seed menu when DB unset)
  *   POST ?action=eta_estimate {distanceKm,itemCount,peak}     -> demo prep+travel ETA breakdown
+ *   POST ?action=group_split {totalGBP|subtotalGBP+...,people} -> demo exact-penny group split
+ *   POST ?action=delivery_window {desiredTime,distanceKm,...}  -> demo order-by planner
+ *   POST ?action=admin_restaurant_open {id,is_open} (admin)    -> open/close a restaurant
  *   POST ?action=cancel_order {id,phone}         -> customer cancel (placed
  *      only, phone must match; Stripe-paid orders are refused — no refund
  *      is faked, contact the restaurant)
@@ -308,6 +311,13 @@ async function handleRequest(req, res, pre) {
   /* Round-2 free features that also work on the bundled seed menu. */
   if (action === 'eta_estimate') {
     return D.sendJson(res, 200, { configured: D.isConfigured(), eta: D.etaEstimate({ ...Object.fromEntries(q), ...body }) });
+  }
+  if (action === 'group_split') {
+    return D.sendJson(res, 200, { configured: D.isConfigured(), split: D.groupSplit({ ...Object.fromEntries(q), ...body }) });
+  }
+  if (action === 'delivery_window') {
+    const w = D.deliveryWindow({ ...Object.fromEntries(q), ...body });
+    return D.sendJson(res, w.error ? 400 : 200, { configured: D.isConfigured(), window: w, ...(w.error ? { error: w.error } : {}) });
   }
   if (action === 'meal_plan' && !D.isConfigured()) {
     return D.sendJson(res, 200, { configured: false, demo: true,
@@ -822,6 +832,17 @@ async function handleRequest(req, res, pre) {
                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`, vals);
         if (!rows.length) return D.sendJson(res, 404, { error: 'menu item not found' });
         return D.sendJson(res, id ? 200 : 201, { configured: true, menu_item: D.mapMenuItem(rows[0]) });
+      }
+      case 'admin_restaurant_open': {
+        if (!requireAdmin(req, res)) return;
+        const rid = D.posInt(body.id);
+        if (!rid || typeof body.is_open !== 'boolean') {
+          return D.sendJson(res, 400, { error: 'id (positive integer) and is_open (boolean) required' });
+        }
+        const { rows } = await db.query(
+          'UPDATE restaurants SET is_open=$1 WHERE id=$2 RETURNING *', [body.is_open, rid]);
+        if (!rows.length) return D.sendJson(res, 404, { error: 'restaurant not found' });
+        return D.sendJson(res, 200, { configured: true, restaurant: D.mapRestaurant(rows[0]) });
       }
       case 'meal_plan': {
         const rests = await fetchRestaurantsWithMenu(db);

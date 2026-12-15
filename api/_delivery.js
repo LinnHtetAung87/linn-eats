@@ -1038,6 +1038,34 @@ function ordersCsv(orders){
   return lines.join('\n')+'\n';
 }
 
+/* ===== Round-3 free features: group split, order-by window (demo, pure) ===== */
+function groupSplit(opts){
+  opts=opts||{};
+  const people=Math.max(1,Math.min(50,parseInt(opts.people,10)||2));
+  let total=Number(opts.totalGBP);
+  if(!Number.isFinite(total)) total=(Number(opts.subtotalGBP)||0)+(Number(opts.deliveryFeeGBP)||0)
+    +(Number(opts.tipGBP)||0)-(Number(opts.discountGBP)||0);
+  total=Math.max(0,Math.min(10000,total));
+  const pennies=Math.round(total*100), base=Math.floor(pennies/people), rem=pennies-base*people;
+  const shares=Array.from({length:people},(_,i)=>({person:i+1,
+    amountGBP:round2((base+(i<rem?1:0))/100)}));
+  return {totalGBP:round2(total),people,perPersonGBP:round2(total/people),shares,
+    remainderPennies:rem,demo:true,
+    note:'DEMO group split — shares differ by at most 1p so they sum exactly to the total. No payment is taken.'};
+}
+function deliveryWindow(opts){
+  opts=opts||{};
+  const m=/^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(opts.desiredTime||'').trim());
+  if(!m) return {error:'desiredTime must be HH:MM (24h), e.g. 19:30'};
+  const eta=etaEstimate(opts), desired=Number(m[1])*60+Number(m[2]);
+  const fmt=mins=>{const w=((mins%1440)+1440)%1440;
+    return String(Math.floor(w/60)).padStart(2,'0')+':'+String(w%60).padStart(2,'0');};
+  const orderBy=desired-eta.windowMins[1], latest=desired-eta.windowMins[0];
+  return {desiredTime:fmt(desired),orderByTime:fmt(orderBy),latestOrderTime:fmt(latest),
+    orderPreviousDay:orderBy<0,eta,demo:true,
+    note:'DEMO order-by planner from the ETA estimate window — order by orderByTime for the safest arrival; real times vary.'};
+}
+
 module.exports = {
   SEED_RESTAURANTS, SEED_MENUS, SEED_PROMOS, ORDER_STATUSES, TRANSITIONS,
   CANNED_REPLIES, isConfigured, getPool, ensureSchema,
@@ -1051,5 +1079,5 @@ module.exports = {
   integrationsStatus, safeOrigin, stripSecrets, escHtml,
   createStripeCheckout, verifyStripeSession, verifyStripeWebhook, readRawBody,
   orderEmailContent, sendEmail, sendOrderEmail, retryEmailQueue, emailRetryLimit,
-  seedRestaurantsWithMenu, mealPlan, etaEstimate, ordersCsv,
+  seedRestaurantsWithMenu, mealPlan, etaEstimate, ordersCsv, groupSplit, deliveryWindow,
 };

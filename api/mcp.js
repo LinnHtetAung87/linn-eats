@@ -15,7 +15,10 @@
  *   get_meal_plan         (public)  demo combos within budget (DB or seed menu)
  *   get_eta_estimate      (public)  demo prep+travel ETA breakdown
  *   export_orders_csv     (password) admin CSV, no customer PII
- * 13 tools total.
+ *   get_group_split       (public)  demo exact-penny split of a total among people
+ *   get_delivery_window   (public)  demo order-by planner for a desired time
+ *   set_restaurant_open   (password) open/close a restaurant {id,is_open}
+ * 16 tools total.
  * Password = x-admin-password header vs ADMIN_PASSWORD env; fails closed
  * (error -32001) when unset or wrong. Unknown method/tool -> -32601,
  * bad params -> -32602, DB not configured -> -32002. */
@@ -120,12 +123,35 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: {} },
   },
   {
+    name: 'get_group_split',
+    description: 'DEMO group bill split: totalGBP (or subtotalGBP+deliveryFeeGBP+tipGBP-discountGBP) split among people, shares differ by at most 1p and sum exactly. No payment taken.',
+    inputSchema: { type: 'object', properties: {
+      totalGBP: { type: 'number' }, subtotalGBP: { type: 'number' },
+      deliveryFeeGBP: { type: 'number' }, tipGBP: { type: 'number' },
+      discountGBP: { type: 'number' }, people: { type: 'integer' } } },
+  },
+  {
+    name: 'get_delivery_window',
+    description: 'DEMO order-by planner: desiredTime HH:MM plus distanceKm/itemCount/peak gives safest and latest order times from the ETA window.',
+    inputSchema: { type: 'object', properties: {
+      desiredTime: { type: 'string' }, distanceKm: { type: 'number' },
+      itemCount: { type: 'integer' }, peak: { type: 'boolean' } },
+      required: ['desiredTime'] },
+  },
+  {
+    name: 'set_restaurant_open',
+    description: 'Open or close a restaurant for ordering (admin, requires x-admin-password). {id, is_open}.',
+    inputSchema: { type: 'object', properties: {
+      id: { type: 'integer' }, is_open: { type: 'boolean' } },
+      required: ['id', 'is_open'] },
+  },
+  {
     name: 'get_integrations',
     description: 'Stripe (test checkout) and Resend (email) integration status as configured booleans only — never keys or secrets.',
     inputSchema: { type: 'object', properties: {} },
   },
 ];
-const PASSWORD_TOOLS = new Set(['get_orders', 'get_analytics', 'update_order_status', 'upsert_promo', 'export_orders_csv']);
+const PASSWORD_TOOLS = new Set(['get_orders', 'get_analytics', 'update_order_status', 'upsert_promo', 'export_orders_csv', 'set_restaurant_open']);
 
 function rpcResult(res, id, result) {
   D.sendJson(res, 200, { jsonrpc: '2.0', id, result });
@@ -155,6 +181,12 @@ async function callTool(req, res, id, name, args) {
     });
   }
   if (name === 'get_eta_estimate') return toolText(res, id, { eta: D.etaEstimate(args) });
+  if (name === 'get_group_split') return toolText(res, id, { split: D.groupSplit(args) });
+  if (name === 'get_delivery_window') {
+    const w = D.deliveryWindow(args);
+    if (w.error) return rpcError(res, id, -32602, w.error);
+    return toolText(res, id, { window: w });
+  }
   if (name === 'get_meal_plan' && !D.isConfigured()) {
     return toolText(res, id, { demo: true, configured: false,
       mealPlan: D.mealPlan(D.seedRestaurantsWithMenu(), args) });
@@ -223,6 +255,16 @@ async function callTool(req, res, id, name, args) {
       const orders = await api.fetchOrders(db, null);
       return toolText(res, id, { filename: 'linn-eats-orders.csv', rows: orders.length,
         csv: D.ordersCsv(orders), note: 'Customer name/phone/address/email excluded.' });
+    }
+    case 'set_restaurant_open': {
+      const rid = D.posInt(args.id);
+      if (!rid || typeof args.is_open !== 'boolean') {
+        return rpcError(res, id, -32602, 'id (positive integer) and is_open (boolean) required');
+      }
+      const { rows } = await db.query(
+        'UPDATE restaurants SET is_open=$1 WHERE id=$2 RETURNING *', [args.is_open, rid]);
+      if (!rows.length) return rpcError(res, id, -32602, `restaurant ${rid} not found`);
+      return toolText(res, id, { restaurant: D.mapRestaurant(rows[0]) });
     }
     case 'get_popular_dishes':
       return toolText(res, id, { dishes: await D.popularDishes(db, args.limit) });

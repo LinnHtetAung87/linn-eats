@@ -84,6 +84,10 @@ const I18N = {
     etaTitle: 'Delivery ETA estimate (demo)', distanceKm: 'Distance km', items: 'Items', peakTime: 'Peak time', estimate: 'Estimate',
     exportCsv: 'Export orders CSV (admin, no customer details)', noMealPlan: 'No combo fits that budget — try a bigger budget.',
     perPerson: 'per person', inclDelivery: 'incl. delivery', prep: 'prep', travel: 'travel',
+    groupSplit: 'Group bill split (demo)', splitBill: 'Split bill', orderBy: 'Order-by planner (demo)',
+    desiredTime: 'Want it at', planOrderBy: 'Plan order time', each: 'each',
+    restaurantOpenAdmin: 'Open / close restaurant (admin)', restaurantId: 'Restaurant id',
+    isOpen: 'Open for orders', saveOpenState: 'Save open/closed',
   },
   my: {
     heroTitle: 'ဗိုက်ဆာနေလား? အစားအစာ အိမ်အရောက် မြန်မြန်ပို့ပေးမယ်။',
@@ -163,6 +167,10 @@ const I18N = {
     etaTitle: 'ပို့ဆောင်ချိန် ခန့်မှန်းချက် (demo)', distanceKm: 'အကွာအဝေး km', items: 'ပစ္စည်းများ', peakTime: 'အလုပ်များချိန်', estimate: 'ခန့်မှန်းရန်',
     exportCsv: 'Orders CSV ထုတ်ရန် (admin, ဝယ်သူအချက်အလက် မပါ)', noMealPlan: 'ထိုဘတ်ဂျက်နှင့် ကိုက်ညီသော combo မရှိပါ — ဘတ်ဂျက် တိုးကြည့်ပါ။',
     perPerson: 'တစ်ဦးလျှင်', inclDelivery: 'ပို့ခအပါ', prep: 'ပြင်ဆင်', travel: 'ခရီး',
+    groupSplit: 'အဖွဲ့လိုက် ငွေခွဲရန် (demo)', splitBill: 'ငွေခွဲရန်', orderBy: 'မှာရမည့်အချိန် စီစဉ်မှု (demo)',
+    desiredTime: 'လိုချင်သောအချိန်', planOrderBy: 'အချိန် စီစဉ်ရန်', each: 'တစ်ဦးစီ',
+    restaurantOpenAdmin: 'ဆိုင် ဖွင့် / ပိတ် (admin)', restaurantId: 'ဆိုင် id',
+    isOpen: 'မှာယူရန် ဖွင့်ထားသည်', saveOpenState: 'ဖွင့်/ပိတ် သိမ်းရန်',
   },
 };
 
@@ -2537,6 +2545,38 @@ function init() {
     a.href = URL.createObjectURL(new Blob([data.csv], { type: 'text/csv' }));
     a.download = data.filename || 'linn-eats-orders.csv'; a.click();
     URL.revokeObjectURL(a.href); toast('⬇️ CSV ' + (data.rows || 0));
+  });
+  /* Round-3: group split + order-by planner + admin open/close (demo/free) */
+  const gsBtn = $('gsBtn');
+  if (gsBtn) gsBtn.addEventListener('click', async () => {
+    try {
+      const { data } = await api('group_split', { method: 'POST', body: {
+        totalGBP: Number($('gsTotal').value) || 0, people: Number($('gsPeople').value) || 2 } });
+      const s = data.split || {};
+      $('gsResult').textContent = '👥 £' + Number(s.totalGBP).toFixed(2) + ' ÷ ' + s.people
+        + ' = ' + (s.shares || []).map((x) => '£' + Number(x.amountGBP).toFixed(2)).join(' · ')
+        + ' ' + t('each') + ' · demo';
+    } catch (_) { $('gsResult').textContent = '⛔'; }
+  });
+  const obBtn = $('obBtn');
+  if (obBtn) obBtn.addEventListener('click', async () => {
+    try {
+      const { status, data } = await api('delivery_window', { method: 'POST', body: {
+        desiredTime: $('obTime').value, distanceKm: Number($('obKm').value) || 3 } });
+      const w = data.window || {};
+      $('obResult').textContent = status === 200
+        ? '⏰ ' + w.orderByTime + ' – ' + w.latestOrderTime + ' → ' + w.desiredTime + ' · demo'
+        : '⛔ ' + (data.error || '');
+    } catch (_) { $('obResult').textContent = '⛔'; }
+  });
+  const roBtn = $('roBtn');
+  if (roBtn) roBtn.addEventListener('click', async () => {
+    const { status, data } = await api('admin_restaurant_open', { method: 'POST', admin: true, body: {
+      id: Number($('roId').value) || 0, is_open: $('roOpen').checked } });
+    $('roResult').textContent = status === 200 && data.restaurant
+      ? '✅ ' + data.restaurant.name + ' · ' + (data.restaurant.is_open ? 'open' : 'closed')
+      : '⛔ ' + (data.error || 'Unlock admin first');
+    if (status === 200 && typeof reloadRestaurants === 'function') reloadRestaurants();
   });
   loadData();
 }

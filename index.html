@@ -254,6 +254,20 @@
         <button id="etaBtn" class="pill-btn" type="button" data-i18n="estimate">Estimate</button>
       </div>
       <p id="etaResult" class="muted"></p>
+      <h3>👥 <span data-i18n="groupSplit">Group bill split (demo)</span></h3>
+      <div class="row-gap">
+        <label><span data-i18n="total">Total</span> £ <input id="gsTotal" type="number" min="0" step="0.01" value="42.50"></label>
+        <label><span data-i18n="people">People</span> <input id="gsPeople" type="number" min="1" max="50" value="3"></label>
+        <button id="gsBtn" class="pill-btn" type="button" data-i18n="splitBill">Split bill</button>
+      </div>
+      <p id="gsResult" class="muted"></p>
+      <h3>⏰ <span data-i18n="orderBy">Order-by planner (demo)</span></h3>
+      <div class="row-gap">
+        <label><span data-i18n="desiredTime">Want it at</span> <input id="obTime" type="time" value="19:30"></label>
+        <label><span data-i18n="distanceKm">Distance km</span> <input id="obKm" type="number" min="0.2" max="30" step="0.1" value="3"></label>
+        <button id="obBtn" class="pill-btn" type="button" data-i18n="planOrderBy">Plan order time</button>
+      </div>
+      <p id="obResult" class="muted"></p>
     </div>
 
     <h3 class="section-title">❤️ <span data-i18n="favourites">Favourites</span></h3>
@@ -291,6 +305,13 @@
       <div class="card stack">
         <h3 data-i18n="orders">Orders</h3>
         <div class="row-gap"><button id="exportCsvBtn" class="pill-btn" type="button">⬇️ <span data-i18n="exportCsv">Export orders CSV (admin, no customer details)</span></button></div>
+        <h4 data-i18n="restaurantOpenAdmin">Open / close restaurant (admin)</h4>
+        <div class="row-gap">
+          <label><span data-i18n="restaurantId">Restaurant id</span> <input id="roId" type="number" min="1" value="1"></label>
+          <label class="check"><input id="roOpen" type="checkbox" checked> <span data-i18n="isOpen">Open for orders</span></label>
+          <button id="roBtn" class="pill-btn" type="button" data-i18n="saveOpenState">Save open/closed</button>
+        </div>
+        <p id="roResult" class="muted"></p>
         <div id="adminOrders" class="stack"></div>
       </div>
 
