@@ -1066,6 +1066,80 @@ function deliveryWindow(opts){
     note:'DEMO order-by planner from the ETA estimate window — order by orderByTime for the safest arrival; real times vary.'};
 }
 
+
+/* ===== Round-4 free features: dietary search, ranking, loyalty value ===== */
+function dietarySearch(restaurants, opts) {
+  opts = opts || {};
+  const avoid = cleanAllergens(opts.avoidAllergens || opts.avoid || '')
+    .split(',').filter(Boolean);
+  const maxCalories = Number(opts.maxCalories) > 0 ? Number(opts.maxCalories) : null;
+  const maxPrice = Number(opts.maxPriceGBP) > 0 ? Number(opts.maxPriceGBP) : null;
+  const vegOnly = opts.vegOnly === true || opts.vegOnly === 'true';
+  const limit = Math.max(1, Math.min(50, parseInt(opts.limit, 10) || 20));
+  const dishes = [];
+  for (const r of (restaurants || [])) {
+    if (r.is_open === false) continue;
+    for (const m of (r.menu || [])) {
+      if (m.available === false) continue;
+      if (vegOnly && !m.is_veg) continue;
+      if (maxPrice !== null && Number(m.price) > maxPrice) continue;
+      const allergens = cleanAllergens(m.allergens || '').split(',').filter(Boolean);
+      if (avoid.some((a) => allergens.includes(a))) continue;
+      const calories = m.calories === null || m.calories === undefined || m.calories === ''
+        ? null : Number(m.calories);
+      if (maxCalories !== null && (calories === null || calories > maxCalories)) continue;
+      dishes.push({ restaurant_id: r.id, restaurant: r.name, dish: m.name,
+        category: m.category, price: round2(m.price), is_veg: !!m.is_veg,
+        allergens, allergenInfoKnown: allergens.length > 0, calories });
+    }
+  }
+  dishes.sort((a, b) => a.price - b.price || a.dish.localeCompare(b.dish));
+  return { avoidAllergens: avoid, maxCalories, maxPriceGBP: maxPrice, vegOnly,
+    count: Math.min(dishes.length, limit), dishes: dishes.slice(0, limit), demo: true,
+    note: 'DEMO dietary filter over listed menu data. Allergen/calorie data may be missing (allergenInfoKnown:false) — always check with the restaurant before ordering.' };
+}
+function restaurantRanking(restaurants, opts) {
+  opts = opts || {};
+  const limit = Math.max(1, Math.min(50, parseInt(opts.limit, 10) || 10));
+  const openOnly = opts.openOnly !== false && opts.openOnly !== 'false';
+  const ranked = (restaurants || [])
+    .filter((r) => !openOnly || r.is_open !== false)
+    .map((r) => {
+      const rating = Number(r.rating) || 0;
+      const mins = Number(r.delivery_mins) || 45;
+      const fee = Number(r.delivery_fee) || 0;
+      const vegDishes = (r.menu || []).filter((m) => m.is_veg && m.available !== false).length;
+      const score = Math.round((rating * 14
+        + Math.max(0, 20 - Math.max(0, mins - 15) * 0.5)
+        + Math.max(0, 10 - fee * 3)
+        + Math.min(5, vegDishes)) * 10) / 10;
+      return { restaurant_id: r.id, restaurant: r.name, cuisine: r.cuisine,
+        rating, delivery_mins: mins, delivery_fee: round2(fee),
+        vegDishes, is_open: r.is_open !== false, score };
+    })
+    .sort((a, b) => b.score - a.score || b.rating - a.rating)
+    .slice(0, limit)
+    .map((r, i) => ({ rank: i + 1, ...r }));
+  return { ranked, demo: true,
+    note: 'DEMO ranking score = rating, delivery speed, fee and veg choice. Not a review or endorsement.' };
+}
+function loyaltyValue(opts) {
+  opts = opts || {};
+  const points = Math.max(0, Math.min(1000000, Math.floor(Number(opts.points) || 0)));
+  const tiers = [
+    { points: 100, rewardGBP: 1, label: '£1 off (demo)' },
+    { points: 250, rewardGBP: 3, label: '£3 off (demo)' },
+    { points: 500, rewardGBP: 7, label: '£7 off (demo)' },
+    { points: 1000, rewardGBP: 15, label: '£15 off (demo)' },
+  ].map((t) => ({ ...t, affordable: points >= t.points,
+    pointsNeeded: Math.max(0, t.points - points) }));
+  const best = tiers.filter((t) => t.affordable).pop() || null;
+  const next = tiers.find((t) => !t.affordable) || null;
+  return { points, earnRate: '1 point per £1 spent', tiers,
+    bestRewardNow: best, nextTier: next, demo: true,
+    note: 'DEMO loyalty value only — no real money, points are not redeemed by this tool.' };
+}
+
 module.exports = {
   SEED_RESTAURANTS, SEED_MENUS, SEED_PROMOS, ORDER_STATUSES, TRANSITIONS,
   CANNED_REPLIES, isConfigured, getPool, ensureSchema,
@@ -1080,4 +1154,5 @@ module.exports = {
   createStripeCheckout, verifyStripeSession, verifyStripeWebhook, readRawBody,
   orderEmailContent, sendEmail, sendOrderEmail, retryEmailQueue, emailRetryLimit,
   seedRestaurantsWithMenu, mealPlan, etaEstimate, ordersCsv, groupSplit, deliveryWindow,
+  dietarySearch, restaurantRanking, loyaltyValue,
 };

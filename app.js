@@ -88,6 +88,10 @@ const I18N = {
     desiredTime: 'Want it at', planOrderBy: 'Plan order time', each: 'each',
     restaurantOpenAdmin: 'Open / close restaurant (admin)', restaurantId: 'Restaurant id',
     isOpen: 'Open for orders', saveOpenState: 'Save open/closed',
+    dietary: 'Dietary dish search (demo)', avoidAllergens: 'Avoid allergens', maxCalories: 'Max kcal',
+    searchDishes: 'Search dishes', ranking: 'Restaurant ranking (demo)', rankBtn: 'Rank restaurants',
+    loyaltyValue: 'Loyalty value (demo)', points: 'Points', checkValue: 'Check value',
+    noDishes: 'No dishes match — allergen/calorie data may be missing; check with the restaurant.',
   },
   my: {
     heroTitle: 'ဗိုက်ဆာနေလား? အစားအစာ အိမ်အရောက် မြန်မြန်ပို့ပေးမယ်။',
@@ -171,6 +175,10 @@ const I18N = {
     desiredTime: 'လိုချင်သောအချိန်', planOrderBy: 'အချိန် စီစဉ်ရန်', each: 'တစ်ဦးစီ',
     restaurantOpenAdmin: 'ဆိုင် ဖွင့် / ပိတ် (admin)', restaurantId: 'ဆိုင် id',
     isOpen: 'မှာယူရန် ဖွင့်ထားသည်', saveOpenState: 'ဖွင့်/ပိတ် သိမ်းရန်',
+    dietary: 'အစားအသောက် ကန့်သတ်ချက် ရှာရန် (demo)', avoidAllergens: 'ရှောင်ရမည့် allergen', maxCalories: 'အများဆုံး kcal',
+    searchDishes: 'ဟင်းလျာ ရှာရန်', ranking: 'ဆိုင် အဆင့်သတ်မှတ်ချက် (demo)', rankBtn: 'အဆင့် သတ်မှတ်ရန်',
+    loyaltyValue: 'အမှတ် တန်ဖိုး (demo)', points: 'အမှတ်များ', checkValue: 'တန်ဖိုး စစ်ရန်',
+    noDishes: 'ကိုက်ညီသော ဟင်းလျာ မရှိပါ — allergen/kcal အချက်အလက် မရှိနိုင်ပါ၊ ဆိုင်ကို မေးပါ။',
   },
 };
 
@@ -2577,6 +2585,47 @@ function init() {
       ? '✅ ' + data.restaurant.name + ' · ' + (data.restaurant.is_open ? 'open' : 'closed')
       : '⛔ ' + (data.error || 'Unlock admin first');
     if (status === 200 && typeof reloadRestaurants === 'function') reloadRestaurants();
+  });
+
+  /* Round-4: dietary search + ranking + loyalty value (demo/free) */
+  const dietBtn = $('dietBtn');
+  if (dietBtn) dietBtn.addEventListener('click', async () => {
+    const box = $('dietResult');
+    try {
+      const { data } = await api('dietary_search', { method: 'POST', body: {
+        avoidAllergens: $('dietAvoid').value.trim(),
+        maxCalories: Number($('dietKcal').value) || undefined,
+        vegOnly: $('dietVeg').checked } });
+      const dishes = (data.dietary && data.dietary.dishes) || [];
+      box.replaceChildren(...(dishes.length ? dishes.slice(0, 10).map((d) =>
+        el('p', 'muted', d.dish + ' · ' + d.restaurant + ' · £' + Number(d.price).toFixed(2)
+          + (d.calories ? ' · ' + d.calories + ' kcal' : '')
+          + (d.allergenInfoKnown ? ' · ⚠️ ' + d.allergens.join(', ') : ' · allergen info unknown')))
+        : [el('p', 'muted', t('noDishes'))]));
+    } catch (_) { box.replaceChildren(el('p', 'muted', t('noDishes'))); }
+  });
+  const rankBtn = $('rankBtn');
+  if (rankBtn) rankBtn.addEventListener('click', async () => {
+    const box = $('rankResult');
+    try {
+      const { data } = await api('restaurant_ranking', { method: 'POST', body: { limit: 6 } });
+      const rows = (data.ranking && data.ranking.ranked) || [];
+      box.replaceChildren(...rows.map((r) => el('p', 'muted',
+        '#' + r.rank + ' ' + r.restaurant + ' · ⭐ ' + r.rating + ' · 🛵 ' + r.delivery_mins
+        + ' min · £' + Number(r.delivery_fee).toFixed(2) + ' · score ' + r.score + ' · demo')));
+    } catch (_) { box.replaceChildren(el('p', 'muted', '⛔')); }
+  });
+  const lvBtn = $('lvBtn');
+  if (lvBtn) lvBtn.addEventListener('click', async () => {
+    try {
+      const { data } = await api('loyalty_value', { method: 'POST', body: {
+        points: Number($('lvPoints').value) || 0 } });
+      const l = data.loyalty || {};
+      $('lvResult').textContent = '⭐ ' + l.points + ' ' + t('points') + ' · '
+        + (l.bestRewardNow ? l.bestRewardNow.label : '—')
+        + (l.nextTier ? ' · +' + l.nextTier.pointsNeeded + ' → ' + l.nextTier.label : '')
+        + ' · demo';
+    } catch (_) { $('lvResult').textContent = '⛔'; }
   });
   loadData();
 }

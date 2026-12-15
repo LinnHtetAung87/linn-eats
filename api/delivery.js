@@ -319,6 +319,16 @@ async function handleRequest(req, res, pre) {
     const w = D.deliveryWindow({ ...Object.fromEntries(q), ...body });
     return D.sendJson(res, w.error ? 400 : 200, { configured: D.isConfigured(), window: w, ...(w.error ? { error: w.error } : {}) });
   }
+  if (action === 'loyalty_value') {
+    return D.sendJson(res, 200, { configured: D.isConfigured(), loyalty: D.loyaltyValue({ ...Object.fromEntries(q), ...body }) });
+  }
+  if ((action === 'dietary_search' || action === 'restaurant_ranking') && !D.isConfigured()) {
+    const seed = D.seedRestaurantsWithMenu();
+    return D.sendJson(res, 200, { configured: false, demo: true,
+      ...(action === 'dietary_search'
+        ? { dietary: D.dietarySearch(seed, { ...Object.fromEntries(q), ...body }) }
+        : { ranking: D.restaurantRanking(seed, { ...Object.fromEntries(q), ...body }) }) });
+  }
   if (action === 'meal_plan' && !D.isConfigured()) {
     return D.sendJson(res, 200, { configured: false, demo: true,
       mealPlan: D.mealPlan(D.seedRestaurantsWithMenu(), { ...Object.fromEntries(q), ...body }) });
@@ -848,6 +858,16 @@ async function handleRequest(req, res, pre) {
         const rests = await fetchRestaurantsWithMenu(db);
         return D.sendJson(res, 200, { configured: true,
           mealPlan: D.mealPlan(rests, { ...Object.fromEntries(q), ...body }) });
+      }
+      case 'dietary_search': {
+        const rests = await fetchRestaurantsWithMenu(db);
+        return D.sendJson(res, 200, { configured: true,
+          dietary: D.dietarySearch(rests, { ...Object.fromEntries(q), ...body }) });
+      }
+      case 'restaurant_ranking': {
+        const rests = await fetchRestaurantsWithMenu(db);
+        return D.sendJson(res, 200, { configured: true,
+          ranking: D.restaurantRanking(rests, { ...Object.fromEntries(q), ...body }) });
       }
       case 'export_orders_csv': {
         if (!requireAdmin(req, res)) return;

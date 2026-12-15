@@ -268,6 +268,23 @@
         <button id="obBtn" class="pill-btn" type="button" data-i18n="planOrderBy">Plan order time</button>
       </div>
       <p id="obResult" class="muted"></p>
+      <h3>🥗 <span data-i18n="dietary">Dietary dish search (demo)</span></h3>
+      <div class="row-gap">
+        <label><span data-i18n="avoidAllergens">Avoid allergens</span> <input id="dietAvoid" type="text" placeholder="peanuts, gluten"></label>
+        <label><span data-i18n="maxCalories">Max kcal</span> <input id="dietKcal" type="number" min="0" placeholder="600"></label>
+        <label class="check"><input id="dietVeg" type="checkbox"> <span data-i18n="vegOnlyShort">Veg only</span></label>
+        <button id="dietBtn" class="pill-btn" type="button" data-i18n="searchDishes">Search dishes</button>
+      </div>
+      <div id="dietResult" class="stack"></div>
+      <h3>🏆 <span data-i18n="ranking">Restaurant ranking (demo)</span></h3>
+      <div class="row-gap"><button id="rankBtn" class="pill-btn" type="button" data-i18n="rankBtn">Rank restaurants</button></div>
+      <div id="rankResult" class="stack"></div>
+      <h3>⭐ <span data-i18n="loyaltyValue">Loyalty value (demo)</span></h3>
+      <div class="row-gap">
+        <label><span data-i18n="points">Points</span> <input id="lvPoints" type="number" min="0" value="250"></label>
+        <button id="lvBtn" class="pill-btn" type="button" data-i18n="checkValue">Check value</button>
+      </div>
+      <p id="lvResult" class="muted"></p>
     </div>
 
     <h3 class="section-title">❤️ <span data-i18n="favourites">Favourites</span></h3>

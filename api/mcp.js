@@ -18,7 +18,10 @@
  *   get_group_split       (public)  demo exact-penny split of a total among people
  *   get_delivery_window   (public)  demo order-by planner for a desired time
  *   set_restaurant_open   (password) open/close a restaurant {id,is_open}
- * 16 tools total.
+ *   search_dishes_by_diet (public)  demo allergen/calorie/veg/price dish filter
+ *   get_restaurant_ranking(public)  demo score ranking (rating/speed/fee/veg)
+ *   get_loyalty_value     (public)  demo points-to-reward tiers
+ * 19 tools total.
  * Password = x-admin-password header vs ADMIN_PASSWORD env; fails closed
  * (error -32001) when unset or wrong. Unknown method/tool -> -32601,
  * bad params -> -32602, DB not configured -> -32002. */
@@ -146,6 +149,24 @@ const TOOLS = [
       required: ['id', 'is_open'] },
   },
   {
+    name: 'search_dishes_by_diet',
+    description: 'DEMO dietary dish search across open restaurants: avoidAllergens (comma list), maxCalories, maxPriceGBP, vegOnly. Missing allergen data is flagged, not assumed safe.',
+    inputSchema: { type: 'object', properties: {
+      avoidAllergens: { type: 'string' }, maxCalories: { type: 'number' },
+      maxPriceGBP: { type: 'number' }, vegOnly: { type: 'boolean' },
+      limit: { type: 'integer' } } },
+  },
+  {
+    name: 'get_restaurant_ranking',
+    description: 'DEMO restaurant ranking by score from rating, delivery speed, delivery fee and veg dishes.',
+    inputSchema: { type: 'object', properties: { limit: { type: 'integer' } } },
+  },
+  {
+    name: 'get_loyalty_value',
+    description: 'DEMO loyalty points value: reward tiers, best reward now and points to next tier. No points are redeemed.',
+    inputSchema: { type: 'object', properties: { points: { type: 'integer' } } },
+  },
+  {
     name: 'get_integrations',
     description: 'Stripe (test checkout) and Resend (email) integration status as configured booleans only — never keys or secrets.',
     inputSchema: { type: 'object', properties: {} },
@@ -186,6 +207,14 @@ async function callTool(req, res, id, name, args) {
     const w = D.deliveryWindow(args);
     if (w.error) return rpcError(res, id, -32602, w.error);
     return toolText(res, id, { window: w });
+  }
+  if (name === 'get_loyalty_value') return toolText(res, id, { loyalty: D.loyaltyValue(args) });
+  if ((name === 'search_dishes_by_diet' || name === 'get_restaurant_ranking') && !D.isConfigured()) {
+    const seed = D.seedRestaurantsWithMenu();
+    return toolText(res, id, { demo: true, configured: false,
+      ...(name === 'search_dishes_by_diet'
+        ? { dietary: D.dietarySearch(seed, args) }
+        : { ranking: D.restaurantRanking(seed, args) }) });
   }
   if (name === 'get_meal_plan' && !D.isConfigured()) {
     return toolText(res, id, { demo: true, configured: false,
@@ -251,6 +280,10 @@ async function callTool(req, res, id, name, args) {
     }
     case 'get_meal_plan':
       return toolText(res, id, { mealPlan: D.mealPlan(await api.fetchRestaurantsWithMenu(db), args) });
+    case 'search_dishes_by_diet':
+      return toolText(res, id, { dietary: D.dietarySearch(await api.fetchRestaurantsWithMenu(db), args) });
+    case 'get_restaurant_ranking':
+      return toolText(res, id, { ranking: D.restaurantRanking(await api.fetchRestaurantsWithMenu(db), args) });
     case 'export_orders_csv': {
       const orders = await api.fetchOrders(db, null);
       return toolText(res, id, { filename: 'linn-eats-orders.csv', rows: orders.length,
