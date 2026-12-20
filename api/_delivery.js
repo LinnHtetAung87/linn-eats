@@ -267,57 +267,130 @@ ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS allergens TEXT NOT NULL DEFAULT 
 ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS calories INT;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS tip NUMERIC(8,2) NOT NULL DEFAULT 0;`;
 
+/* Idempotent catalogue de-duplication (runs on every cold start inside the
+   ensureSchema transaction, under an advisory lock). Two cold instances
+   racing the original "seed when empty" check double-seeded the catalogue
+   (12 restaurants = 6 unique x2, dishes duplicated too). Keep the lowest id
+   per normalised restaurant name (and per dish name within the kept
+   restaurant), re-point every foreign key at the kept row first — orders,
+   reviews, chat messages, owner users, menu items, and order_items'
+   menu_item_id — then delete the duplicate dishes/restaurants. Favourites
+   are client-side localStorage ids only, so a favourite of a removed
+   duplicate id simply stops matching. Safe to re-run: with no duplicates
+   every statement is a no-op. */
+const REST_MAP_CTE = `WITH rest_map AS (
+  SELECT id, MIN(id) OVER (PARTITION BY lower(btrim(name))) AS keep_id FROM restaurants
+)`;
+const DISH_MAP_CTE = `${REST_MAP_CTE}, dish_map AS (
+  SELECT m.id AS dup_id,
+         MIN(m.id) OVER (PARTITION BY rm.keep_id, lower(btrim(m.name))) AS keep_id
+  FROM menu_items m JOIN rest_map rm ON rm.id = m.restaurant_id
+)`;
+async function dedupeCatalogue(db) {
+  /* Order lines pointing at a duplicate dish move to the kept dish. */
+  await db.query(`${DISH_MAP_CTE}
+    UPDATE order_items oi SET menu_item_id = dm.keep_id
+    FROM dish_map dm WHERE oi.menu_item_id = dm.dup_id AND dm.dup_id <> dm.keep_id`);
+  await db.query(`${DISH_MAP_CTE}
+    DELETE FROM menu_items m USING dish_map dm
+    WHERE m.id = dm.dup_id AND dm.dup_id <> dm.keep_id`);
+  /* Surviving dishes of a duplicate restaurant move to the kept one. */
+  await db.query(`${REST_MAP_CTE}
+    UPDATE menu_items m SET restaurant_id = rm.keep_id
+    FROM rest_map rm WHERE m.restaurant_id = rm.id AND rm.id <> rm.keep_id`);
+  for (const table of ['orders', 'reviews', 'messages', 'users']) {
+    await db.query(`${REST_MAP_CTE}
+      UPDATE ${table} t SET restaurant_id = rm.keep_id
+      FROM rest_map rm WHERE t.restaurant_id = rm.id AND rm.id <> rm.keep_id`);
+  }
+  await db.query(`${REST_MAP_CTE}
+    DELETE FROM restaurants r USING rest_map rm
+    WHERE r.id = rm.id AND rm.id <> rm.keep_id`);
+  /* Backstops so duplicates can never be inserted again, by seed or admin. */
+  await db.query(
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_restaurants_name_unique ON restaurants (lower(btrim(name)))');
+  await db.query(
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_menu_items_restaurant_name_unique ON menu_items (restaurant_id, lower(btrim(name)))');
+}
+
 let schemaReady = null;
-/* Create tables + seed restaurants/menu/promos when empty. Memoised per
-   function instance; a failure clears the memo so the next request retries. */
+/* Create tables, de-duplicate the catalogue, and seed restaurants/menu/
+   promos when empty. The whole pass runs in one transaction under a
+   Postgres advisory lock, so concurrent cold starts serialise instead of
+   double-seeding; seed inserts also use ON CONFLICT DO NOTHING against the
+   unique name indexes. Memoised per function instance; a failure clears
+   the memo so the next request retries. */
 function ensureSchema(dbOverride) {
   if (!schemaReady) {
     schemaReady = (async () => {
-      const db = dbOverride || getPool();
-      if (!db) throw new Error('DATABASE_URL is not set');
-      await db.query(SCHEMA_SQL);
-      const { rows } = await db.query('SELECT COUNT(*)::int AS n FROM restaurants');
-      if (rows[0].n === 0) {
-        for (let i = 0; i < SEED_RESTAURANTS.length; i++) {
-          const r = SEED_RESTAURANTS[i];
-          const ins = await db.query(
-            `INSERT INTO restaurants (name, cuisine, rating, delivery_mins, delivery_fee, emoji, gradient, description, slug, area, lat, lng)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
-            [r.name, r.cuisine, r.rating, r.delivery_mins, r.delivery_fee, r.emoji, r.gradient, r.description, r.slug, r.area, r.lat, r.lng]);
-          for (const m of SEED_MENUS[i]) {
-            await db.query(
-              `INSERT INTO menu_items (restaurant_id, name, description, price, category, emoji, is_veg)
-               VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-              [ins.rows[0].id, m[0], m[1], m[2], m[3], m[4], m[5]]);
+      const pool = dbOverride || getPool();
+      if (!pool) throw new Error('DATABASE_URL is not set');
+      const db = typeof pool.connect === 'function' ? await pool.connect() : pool;
+      const inTx = db !== pool;
+      try {
+        if (inTx) {
+          await db.query('BEGIN');
+          await db.query("SELECT pg_advisory_xact_lock(hashtext('linn-eats-catalogue-seed'))");
+        }
+        await db.query(SCHEMA_SQL);
+        await dedupeCatalogue(db);
+        const { rows } = await db.query('SELECT COUNT(*)::int AS n FROM restaurants');
+        if (rows[0].n === 0) {
+          for (let i = 0; i < SEED_RESTAURANTS.length; i++) {
+            const r = SEED_RESTAURANTS[i];
+            const ins = await db.query(
+              `INSERT INTO restaurants (name, cuisine, rating, delivery_mins, delivery_fee, emoji, gradient, description, slug, area, lat, lng)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+               ON CONFLICT DO NOTHING RETURNING id`,
+              [r.name, r.cuisine, r.rating, r.delivery_mins, r.delivery_fee, r.emoji, r.gradient, r.description, r.slug, r.area, r.lat, r.lng]);
+            let restaurantId = ins.rows.length ? ins.rows[0].id : null;
+            if (!restaurantId) {
+              const found = await db.query(
+                'SELECT id FROM restaurants WHERE lower(btrim(name)) = lower(btrim($1))', [r.name]);
+              if (!found.rows.length) continue;
+              restaurantId = found.rows[0].id;
+            }
+            for (const m of SEED_MENUS[i]) {
+              await db.query(
+                `INSERT INTO menu_items (restaurant_id, name, description, price, category, emoji, is_veg)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`,
+                [restaurantId, m[0], m[1], m[2], m[3], m[4], m[5]]);
+            }
           }
         }
-      }
-      for (const p of SEED_PROMOS) {
-        await db.query(
-          `INSERT INTO promos (code, kind, value, description) VALUES ($1,$2,$3,$4)
-           ON CONFLICT (code) DO NOTHING`,
-          [p.code, p.kind, p.value, p.description]);
-      }
-      /* Backfill location/slug on restaurants seeded before maps existed,
-         then ensure one demo owner account per restaurant. */
-      for (const r of SEED_RESTAURANTS) {
-        await db.query(
-          `UPDATE restaurants SET slug=COALESCE(slug,$2), area=CASE WHEN area='' THEN $3 ELSE area END,
-             lat=COALESCE(lat,$4), lng=COALESCE(lng,$5) WHERE name=$1`,
-          [r.name, r.slug, r.area, r.lat, r.lng]);
-      }
-      const rests = await db.query('SELECT id, name, slug FROM restaurants ORDER BY id');
-      for (const r of rests.rows) {
-        const slug = r.slug || slugify(r.name);
-        if (!r.slug) await db.query('UPDATE restaurants SET slug=$1 WHERE id=$2', [slug, r.id]);
-        const ownerEmail = `owner@${slug}.demo`;
-        const existingOwner = await db.query('SELECT id FROM users WHERE email = $1', [ownerEmail]);
-        if (!existingOwner.rows.length) {
+        for (const p of SEED_PROMOS) {
           await db.query(
-            `INSERT INTO users (email, password_hash, name, role, restaurant_id)
-             VALUES ($1,$2,$3,'owner',$4) ON CONFLICT (email) DO NOTHING`,
-            [ownerEmail, hashPassword('owner123'), `${r.name} Owner`, r.id]);
+            `INSERT INTO promos (code, kind, value, description) VALUES ($1,$2,$3,$4)
+             ON CONFLICT (code) DO NOTHING`,
+            [p.code, p.kind, p.value, p.description]);
         }
+        /* Backfill location/slug on restaurants seeded before maps existed,
+           then ensure one demo owner account per restaurant. */
+        for (const r of SEED_RESTAURANTS) {
+          await db.query(
+            `UPDATE restaurants SET slug=COALESCE(slug,$2), area=CASE WHEN area='' THEN $3 ELSE area END,
+               lat=COALESCE(lat,$4), lng=COALESCE(lng,$5) WHERE name=$1`,
+            [r.name, r.slug, r.area, r.lat, r.lng]);
+        }
+        const rests = await db.query('SELECT id, name, slug FROM restaurants ORDER BY id');
+        for (const r of rests.rows) {
+          const slug = r.slug || slugify(r.name);
+          if (!r.slug) await db.query('UPDATE restaurants SET slug=$1 WHERE id=$2', [slug, r.id]);
+          const ownerEmail = `owner@${slug}.demo`;
+          const existingOwner = await db.query('SELECT id FROM users WHERE email = $1', [ownerEmail]);
+          if (!existingOwner.rows.length) {
+            await db.query(
+              `INSERT INTO users (email, password_hash, name, role, restaurant_id)
+               VALUES ($1,$2,$3,'owner',$4) ON CONFLICT (email) DO NOTHING`,
+              [ownerEmail, hashPassword('owner123'), `${r.name} Owner`, r.id]);
+          }
+        }
+        if (inTx) await db.query('COMMIT');
+      } catch (err) {
+        if (inTx) { try { await db.query('ROLLBACK'); } catch (_) { /* keep original error */ } }
+        throw err;
+      } finally {
+        if (inTx && typeof db.release === 'function') db.release();
       }
     })().catch((err) => { schemaReady = null; throw err; });
   }
@@ -1142,7 +1215,7 @@ function loyaltyValue(opts) {
 
 module.exports = {
   SEED_RESTAURANTS, SEED_MENUS, SEED_PROMOS, ORDER_STATUSES, TRANSITIONS,
-  CANNED_REPLIES, isConfigured, getPool, ensureSchema,
+  CANNED_REPLIES, isConfigured, getPool, ensureSchema, dedupeCatalogue,
   adminConfigured, checkPassword, hashPassword, verifyPassword, newSessionToken,
   hashToken, slugify, validEmail, mapUser, createSession, bearerToken, userFromRequest,
   redactForLog, truncateLogText, ipHash, pruneApiLogs, writeApiLog,

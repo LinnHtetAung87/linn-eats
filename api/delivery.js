@@ -1098,6 +1098,15 @@ async function handleRequest(req, res, pre) {
         return D.sendJson(res, 400, { error: `unknown action: ${action}` });
     }
   } catch (err) {
+    /* Unique restaurant-name / dish-name-per-restaurant indexes (and the
+       users email unique constraint): a duplicate create/rename is a
+       client conflict, not a server error. */
+    if (err && err.code === '23505') {
+      return D.sendJson(res, 409, {
+        configured: true,
+        error: 'already exists — restaurant names and dish names within a restaurant must be unique',
+      });
+    }
     console.error('delivery api error', err);
     return D.sendJson(res, 500, { configured: true, error: 'server error' });
   }
