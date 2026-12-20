@@ -941,6 +941,21 @@ function verifyStripeWebhook(rawBody, signatureHeader, opts) {
 async function readRawBody(req, limit) {
   const max = limit || 1024 * 1024;
   const tooLarge = () => { const e = new Error('Body too large'); e.status = 413; return e; };
+  /* Read the request stream FIRST: on Vercel, merely accessing req.body
+     triggers its JSON body parser and destroys the exact signed bytes. */
+  if (req && typeof req.on === 'function'
+      && typeof req[Symbol.asyncIterator] === 'function' && req.readable !== false) {
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of req) {
+      const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      total += b.length;
+      if (total > max) throw tooLarge();
+      chunks.push(b);
+    }
+    if (total > 0) return Buffer.concat(chunks);
+    /* Empty stream: fall through — a test/mock req may carry body instead. */
+  }
   if (Buffer.isBuffer(req.body)) {
     if (req.body.length > max) throw tooLarge();
     return req.body;
@@ -960,15 +975,7 @@ async function readRawBody(req, limit) {
     e.status = 400;
     throw e;
   }
-  const chunks = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-    total += b.length;
-    if (total > max) throw tooLarge();
-    chunks.push(b);
-  }
-  return Buffer.concat(chunks);
+  return Buffer.alloc(0); /* stream existed but was empty */
 }
 
 const EMAIL_RETRY_DEFAULT = 20;

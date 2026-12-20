@@ -140,4 +140,27 @@ function createHandler(deps) {
 
 module.exports = createHandler();
 module.exports.createHandler = createHandler; // test hook: inject db/env
+/* Web-standard handler: Vercel routes named method exports with a Web
+   Request, whose arrayBuffer() yields the exact signed bytes. (The legacy
+   Node handler above remains for tests/local use; on Vercel its req.body
+   is pre-parsed JSON, which cannot verify the Stripe signature.) */
+async function webHandler(request) {
+  const raw = request.method === 'POST'
+    ? Buffer.from(await request.arrayBuffer()) : Buffer.alloc(0);
+  const headers = {};
+  request.headers.forEach((v, k) => { headers[k.toLowerCase()] = v; });
+  let status = 500;
+  let payload = '{"ok":false,"error":"Internal error"}';
+  const res = {
+    statusCode: 200,
+    setHeader() {},
+    end(body) { status = this.statusCode; payload = body; },
+  };
+  await module.exports({ method: request.method, headers, body: raw }, res);
+  return new Response(payload, {
+    status, headers: { 'Content-Type': 'application/json; charset=utf-8' },
+  });
+}
+module.exports.POST = webHandler;
+module.exports.GET = webHandler;
 module.exports.config = { api: { bodyParser: false } }; // raw body for signature verification
